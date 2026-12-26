@@ -164,9 +164,10 @@ def test_studio_server_end_to_end(tmp_path: Path) -> None:
         assert status["layer_map"][1]["engram_hook"] is True
 
         presets = json.loads(urllib.request.urlopen(f"{base}/api/presets").read().decode("utf-8"))
-        assert len(presets["models"]) == 10
+        assert len(presets["models"]) == 11
         assert {
             "rp-ternary-abliterated",
+            "rp-bf16-abliterated",
             "novel-bf16-abliterated",
             "rp-gguf-abliterated",
             "novel-gguf-abliterated",
@@ -460,6 +461,7 @@ def test_prequantized_model_ref_and_preset_quant_kind(tmp_path: Path, monkeypatc
     assert get_preset("rp-ternary-abliterated").quant_kind == "ternary"
     assert get_preset("rp-w4a8").quant_kind == "w4a8"
     assert get_preset("rp-bf16").quant_kind == "bf16"
+    assert get_preset("rp-bf16-abliterated").quant_kind == "bf16"
     assert get_preset("novel-bf16").quant_kind == "bf16"
     assert get_preset("novel-bf16-abliterated").quant_kind == "bf16"
     assert get_preset("rp-gguf-abliterated").quant_kind == "gguf"

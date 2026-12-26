@@ -56,7 +56,7 @@ flowchart LR
    - `AI_AGENT_HOWTO_JA.md` 開始プロンプトのワンクリックコピーと、AI エージェントが作った 3 ファイル（`character_profile.json`・`char_dialogues.jsonl`・`char_lore.json`、CSV/Markdown 台本可）の一括インポート・品質検査・`Looped LoRA` 学習起動を備えています。
    - ベース 31B モデルを再読み込みせずに **`LoRA` / `Engram` を即時切替** でき、ライブ `EngramEdit` ボタンで口癖や固有名詞を書き込めます（`--lora` 装着時は自動で `steps=30 / lr=0.02 / lambda_anchor=2.0` と `eval_paraphrases` NLL 最良時点へのロールバックが有効）。
 3. **エンジン設定・OpenAI 互換 API（`エンジン設定・OpenAI API`）**
-   - 10 種類の `StudioYebisu-ship-it` プリセット（通常版 6 種と低拒否版 4 種）、VRAM バジェット選択（`6 GiB` / `8 GiB` / `12 GiB` / `16 GiB` / `24 GiB` / `自動`）、52 層ハイブリッド配置マップ（`linear_attention` / `full_attention` / `moe` GPU / `moe` CPU-SIMD / Engram Hook）を表示します。
+   - 11 種類の `StudioYebisu-ship-it` プリセット（通常版 6 種と低拒否・Uncensored v2 版 5 種）、VRAM バジェット選択（`6 GiB` / `8 GiB` / `12 GiB` / `16 GiB` / `24 GiB` / `自動`）、52 層ハイブリッド配置マップ（`linear_attention` / `full_attention` / `moe` GPU / `moe` CPU-SIMD / Engram Hook）を表示します。
    - `EpochAnchorStore` 自動コンテキスト圧縮、`HybridPrefixCache` ヒット統計、および外部 `llama-server` 向け `--llama-server-url` プロキシ設定を管理できます（`POST /api/compaction`・`POST /api/rp/compact`・`POST /api/kv-cache`・`POST /api/upstream`）。
    - SillyTavern や OpenWebUI からそのまま接続できる `/v1/models` と `/v1/chat/completions`（`stream: true` SSE・`reasoning_content`・`repetition_penalty` 対応）を提供します。
 
@@ -197,10 +197,11 @@ for chunk in stream:
 | 日本語小説 BF16 | [`edama-petit-0.1-31b-a3b-novel-ja`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-novel-ja) | BF16 (58.3 GiB) | 対応（低VRAM時は自動INT4化） |
 | ロールプレイ GGUF バンドル | [`edama-petit-0.1-31b-a3b-roleplay-ja-gguf`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-gguf) | `TQ2_0`/`MXFP4_MOE`/`Q4_0`/`Q8_0` | 外部 `llama.cpp` 用（`--llama-server-url` プロキシ対応） |
 | 日本語小説 GGUF `Q8_0` | [`edama-petit-0.1-31b-a3b-novel-ja-gguf`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-novel-ja-gguf) | `Q8_0` (30.9 GiB) | 外部 `llama.cpp` 用（`--llama-server-url` プロキシ対応） |
-| ロールプレイ 厳密3値化（低拒否版） | [`edama-petit-0.1-31b-a3b-roleplay-ja-ternary-abliterated`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-ternary-abliterated) | `Q2_0 {-1,0,+1}` (12.2 GiB) | 対応（Engram + Looped LoRA） |
-| 日本語小説 BF16（低拒否版） | [`edama-petit-0.1-31b-a3b-novel-ja-abliterated`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-novel-ja-abliterated) | BF16 (58.3 GiB) | 対応（低VRAM時は自動INT4化） |
-| ロールプレイ GGUF `TQ2_0`（低拒否版） | [`edama-petit-0.1-31b-a3b-roleplay-ja-abliterated-gguf`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-abliterated-gguf) | `TQ2_0-Ternary` (9.55 GiB) | 外部 `llama.cpp` 用（`--llama-server-url` プロキシ対応） |
-| 日本語小説 GGUF `Q8_0`（低拒否版） | [`edama-petit-0.1-31b-a3b-novel-ja-abliterated-gguf`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-novel-ja-abliterated-gguf) | `Q8_0` (30.92 GiB) | 外部 `llama.cpp` 用（`--llama-server-url` プロキシ対応） |
+| ロールプレイ 厳密3値化（低拒否版 v1） | [`edama-petit-0.1-31b-a3b-roleplay-ja-ternary-abliterated`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-ternary-abliterated) | `Q2_0 {-1,0,+1}` (12.2 GiB) | 対応（Engram + Looped LoRA） |
+| ロールプレイ BF16 + キット（Uncensored v2） | [`edama-petit-0.1-31b-a3b-roleplay-ja-abliterated`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-abliterated) | BF16 (59.6 GiB) | 対応（再較正済み Engram + キット） |
+| 日本語小説 BF16（Uncensored v2） | [`edama-petit-0.1-31b-a3b-novel-ja-abliterated`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-novel-ja-abliterated) | BF16 (58.3 GiB) | 対応（低VRAM時は自動INT4化） |
+| ロールプレイ GGUF（Uncensored v2 / v1） | [`edama-petit-0.1-31b-a3b-roleplay-ja-abliterated-gguf`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-abliterated-gguf) | `MXFP4_MOE` (16.39 GiB) / `Q8_0` (30.92 GiB) / `TQ2_0` (9.55 GiB) | 外部 `llama.cpp` 用（`--llama-server-url` プロキシ対応） |
+| 日本語小説 GGUF（Uncensored v2） | [`edama-petit-0.1-31b-a3b-novel-ja-abliterated-gguf`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-novel-ja-abliterated-gguf) | `MXFP4_MOE` (16.39 GiB) / `Q8_0` (30.92 GiB) | 外部 `llama.cpp` 用（`--llama-server-url` プロキシ対応） |
 
 ---
 
@@ -220,7 +221,7 @@ for chunk in stream:
 CUDA_VISIBLE_DEVICES="" pytest -v tests/
 ```
 
-- `test_cpu_moe_kernel.py`・`test_studio_server.py`・`test_compaction.py`・`test_kv_cache.py` の全 **`20 passed`** を WSL2 CPU 環境で確認しました。
+- `test_cpu_moe_kernel.py`・`test_studio_server.py`・`test_compaction.py`・`test_kv_cache.py` の **`22 passed, 1 skipped`** を WSL2 CPU 環境で確認しました（skip は WSL2 側の `cargo` 未導入による Rust テスト）。
 - Windows 上の Rust DLL ビルド（`cargo build --release --offline`）も通過しています。
 
 ---
