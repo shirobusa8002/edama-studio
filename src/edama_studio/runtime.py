@@ -42,6 +42,18 @@ from edama_studio.presets import get_preset
 DEFAULT_HEADROOM_GIB = 1.2
 
 
+def _compute_device(cpu_only: bool = False) -> torch.device:
+    if cpu_only:
+        return torch.device("cpu")
+    if torch.cuda.is_available():
+        return torch.device("cuda:0")
+    # The checkpoints use BF16, which MPS supports on macOS 14 and newer.
+    mps = getattr(torch.backends, "mps", None)
+    if mps is not None and mps.is_available() and mps.is_macos_or_newer(14, 0):
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
 class RuntimeState(str, Enum):
     UNLOADED = "unloaded"
     LOADING = "loading"
@@ -79,7 +91,7 @@ class TrainingJob:
 
 
 class RuntimeManager:
-    def __init__(self, work_dir: Path | str | None = None) -> None:
+    def __init__(self, work_dir: Path | str | None = None, *, cpu_only: bool = False) -> None:
         self.work_dir = Path(work_dir or "./work_edama_studio").resolve()
         self.chars_dir = self.work_dir / "characters"
         self.engram_dir_root = self.work_dir / "engrams"
@@ -99,6 +111,7 @@ class RuntimeManager:
         self.sidecar: EdamaEngramSidecar | None = None
 
         self.model_id: str | None = None
+        self.last_model_id: str | None = None
         self.model_format: str | None = None
         self.resolved_model_dir: Path | None = None
         self.lora_path: str | None = None
@@ -116,6 +129,7 @@ class RuntimeManager:
         self.digest_cache: OrderedDict[str, str] = OrderedDict()
         self.jobs: dict[str, TrainingJob] = {}
         self._layer_map: list[dict[str, Any]] = []
+        self.cpu_only = cpu_only
 
     def _compute_layer_map(self) -> list[dict[str, Any]]:
         if self.model is None:
@@ -128,16 +142,17 @@ class RuntimeManager:
         residency = self.hybrid_info.get("layer_residency", {})
         engram_layers = set(int(k) for k in self.sidecar.layers.keys()) if self.sidecar is not None else set()
         rows: list[dict[str, Any]] = []
+        model_device = next(self.model.parameters()).device.type
         for idx in range(len(backbone.layers)):
             btype = block_types[idx] if idx < len(block_types) else "unknown"
-            placement = "gpu"
+            placement = "cpu" if model_device == "cpu" else "gpu"
             if btype == "moe":
                 matched = None
                 for key, val in residency.items():
                     if f".layers.{idx}." in key or key.endswith(f".layers.{idx}.mixer.experts"):
                         matched = val
                         break
-                placement = matched or "gpu"
+                placement = matched or placement
             rows.append(
                 {
                     "layer": idx,
@@ -166,6 +181,7 @@ class RuntimeManager:
             self.tokenizer = tokenizer
             self.sidecar = sidecar
             self.model_id = model_id
+            self.last_model_id = model_id
             self.model_format = model_format
             self.lora_path = lora_path
             self.engram_path = engram_path
@@ -212,6 +228,8 @@ class RuntimeManager:
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
+            if getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+                torch.mps.empty_cache()
             self.state = RuntimeState.UNLOADED
             self.last_error = None
             return self.get_status()
@@ -246,7 +264,7 @@ class RuntimeManager:
             self.engram_cpu_offload = bool(engram_cpu_offload)
 
         try:
-            comp_dev = torch.device("cpu") if (cpu_only or not torch.cuda.is_available()) else torch.device("cuda:0")
+            comp_dev = _compute_device(cpu_only or self.cpu_only)
             if preset is not None and preset.quant_kind in ("ternary", "w4a8", "bf16"):
                 qkind = None if preset.quant_kind == "bf16" else preset.quant_kind
             else:
@@ -301,6 +319,7 @@ class RuntimeManager:
                 self.model = model
                 self.tokenizer = tokenizer
                 self.model_id = target_ref
+                self.last_model_id = target_ref
                 self.model_format = fmt
                 if Path(tok_src).is_dir():
                     self.resolved_model_dir = Path(tok_src)
@@ -365,8 +384,9 @@ class RuntimeManager:
                 if not ep.is_dir():
                     raise FileNotFoundError(f"Engram ディレクトリが見つかりません: {clean_engram}")
                 sidecar = EdamaEngramSidecar.from_pretrained(ep, cpu_offload=use_offload)
-                if torch.cuda.is_available() and next(self.base_model_ref.parameters()).device.type == "cuda":
-                    sidecar.move_to_device(next(self.base_model_ref.parameters()).device, dtype=torch.bfloat16)
+                dev = next(self.base_model_ref.parameters()).device
+                if dev.type in ("cuda", "mps"):
+                    sidecar.move_to_device(dev, dtype=torch.bfloat16)
                 sidecar.eval()
                 self.sidecar = sidecar
                 self.engram_path = str(ep)
@@ -566,7 +586,7 @@ class RuntimeManager:
         val_p = char_dir / "char_val.jsonl"
         if not train_p.is_file() or not val_p.is_file():
             raise FileNotFoundError("先に口調データセットをインポートしてください。")
-        base_ref = self.model_id or "StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-ternary"
+        base_ref = self.model_id or self.last_model_id or "StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-ternary"
         out_dir = char_dir / "lora"
         job_id = f"train_{safe_slug}_{int(time.time())}"
         cmd = [
@@ -776,11 +796,24 @@ class RuntimeManager:
                 res_b = torch.cuda.memory_reserved(0)
                 gpu_info = {
                     "available": True,
+                    "backend": "cuda",
                     "name": torch.cuda.get_device_name(0),
                     "allocated_gib": round(alloc_b / (1024**3), 3),
                     "reserved_gib": round(res_b / (1024**3), 3),
                     "free_gib": round(free_b / (1024**3), 3),
                     "total_gib": round(total_b / (1024**3), 3),
+                }
+            elif getattr(torch.backends, "mps", None) is not None and torch.backends.mps.is_available():
+                alloc_b = torch.mps.current_allocated_memory()
+                driver_b = torch.mps.driver_allocated_memory()
+                recommended_b = torch.mps.recommended_max_memory()
+                gpu_info = {
+                    "available": True,
+                    "backend": "mps",
+                    "name": "Apple GPU (MPS)",
+                    "allocated_gib": round(alloc_b / (1024**3), 3),
+                    "reserved_gib": round(driver_b / (1024**3), 3),
+                    "total_gib": round(recommended_b / (1024**3), 3),
                 }
             loop_ctrl = get_looped_lora_controller(self.model) if self.model is not None else None
             return {
@@ -788,6 +821,7 @@ class RuntimeManager:
                 "last_error": self.last_error,
                 "model_id": self.model_id,
                 "model_format": self.model_format,
+                "compute_device": next(self.model.parameters()).device.type if self.model is not None else None,
                 "lora_path": self.lora_path,
                 "lora_loops": loop_ctrl.cfg.num_loops if loop_ctrl is not None else 1,
                 "engram_path": self.engram_path,

@@ -141,7 +141,7 @@
     $("backend-pill").textContent = st.upstream_openai_url
       ? `llama-server | ${st.upstream_openai_url}`
       : (he.backend
-          ? `${he.backend} | GPU ${he.gpu_moe_layers || 0} / CPU ${he.cpu_moe_layers || 0}`
+          ? `${st.compute_device || ""} | ${he.backend} | GPU ${he.gpu_moe_layers || 0} / CPU ${he.cpu_moe_layers || 0}`
           : "CPU-MoE 待機中");
 
     const gpu = st.gpu || {};
@@ -149,7 +149,9 @@
       const used = Number(gpu.reserved_gib || 0);
       const total = Math.max(0.1, Number(gpu.total_gib || 1));
       const pct = Math.min(100, (used / total) * 100);
-      $("vram-text").textContent = `VRAM ${used.toFixed(2)} / ${total.toFixed(1)} GiB`;
+      $("vram-text").textContent = gpu.backend === "mps"
+        ? `MPS メモリ ${used.toFixed(2)} GiB（推奨上限 ${total.toFixed(1)} GiB）`
+        : `VRAM ${used.toFixed(2)} / ${total.toFixed(1)} GiB`;
       $("vram-fill").style.width = `${pct.toFixed(1)}%`;
     } else {
       $("vram-text").textContent = "CPU モード";

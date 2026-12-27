@@ -16,13 +16,18 @@ from edama_ft.ternary_moe import load_ternary_edama_model
 from edama_ft.w4a8_moe import load_w4a8_edama_model
 
 needs_gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a GPU")
+needs_mps = pytest.mark.skipif(
+    not (torch.backends.mps.is_available() and torch.backends.mps.is_macos_or_newer(14, 0)),
+    reason="needs macOS 14 or newer with MPS",
+)
 # A budget of 0 keeps the experts in pinned RAM, 0.9 GiB is enough for all of them.
 PLACEMENTS = {
     "cpu": {"compute_device": "cpu"},
     "ram": {"compute_device": "cuda:0", "vram_budget_gib": 0.0},
     "gpu": {"compute_device": "cuda:0", "vram_budget_gib": 0.9},
+    "mps": {"compute_device": "mps"},
 }
-PLACEMENT = pytest.mark.parametrize("place", ["cpu", pytest.param("ram", marks=needs_gpu), pytest.param("gpu", marks=needs_gpu)])
+PLACEMENT = pytest.mark.parametrize("place", ["cpu", pytest.param("ram", marks=needs_gpu), pytest.param("gpu", marks=needs_gpu), pytest.param("mps", marks=needs_mps)])
 MOE_LAYER = 1
 
 
@@ -34,7 +39,7 @@ def _tiny_model() -> NemotronHForCausalLM:
 def _experts_of(model, place: str):
     experts = model.model.layers[MOE_LAYER].mixer.experts
     codes = experts.matrices()[0]
-    assert (codes.device.type, codes.is_pinned()) == {"cpu": ("cpu", False), "ram": ("cpu", True), "gpu": ("cuda", False)}[place]
+    assert (codes.device.type, codes.is_pinned()) == {"cpu": ("cpu", False), "ram": ("cpu", True), "gpu": ("cuda", False), "mps": ("cpu", False)}[place]
     return experts
 
 

@@ -237,11 +237,14 @@ def test_prebuilt_windows_dll_present_and_rust_avx2_parity(monkeypatch) -> None:
 
 
 def test_rust_avx2_kernel_matches_ternary_and_int4_refs(monkeypatch) -> None:
+    import platform
     import shutil
     from edama_studio import cpu_moe
 
     if shutil.which("cargo") is None:
         pytest.skip("cargo not installed")
+    if platform.machine().lower() not in ("x86_64", "amd64"):
+        pytest.skip("the Rust AVX2 kernel only supports x86-64")
     monkeypatch.setenv("EDAMA_CPU_MOE_BACKEND", "rust")
     monkeypatch.setattr(cpu_moe, "_CACHED_KERNEL", False)
     try:

@@ -13,7 +13,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=7860)
     p.add_argument("--gpu", type=int, default=0, help="Single GPU index (multi-GPU is disabled).")
-    p.add_argument("--cpu-only", action="store_true", help="Disable CUDA and run fully on CPU.")
+    p.add_argument("--cpu-only", action="store_true", help="Run fully on CPU, including models loaded from the UI.")
     p.add_argument("--preload", default=None, help="Optional HF repo ID, preset ID, or local model directory to preload.")
     p.add_argument("--vram-budget-gib", type=float, default=None, help="Target VRAM budget in GiB (e.g. 7.3 for 8GB GPUs).")
     p.add_argument("--headroom-gib", type=float, default=None, help="VRAM kept free for context and activations (default 1.2).")
@@ -51,7 +51,7 @@ def main() -> int:
     from edama_studio.runtime import RuntimeManager
     from edama_studio.server import create_studio_server
 
-    manager = RuntimeManager(work_dir=args.work_dir)
+    manager = RuntimeManager(work_dir=args.work_dir, cpu_only=args.cpu_only)
     manager.update_compaction_config(
         mode=args.compaction_mode,
         rp_max_input_tokens=args.rp_max_context,

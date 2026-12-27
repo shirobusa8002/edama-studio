@@ -393,7 +393,7 @@ def load_w4a8_edama_model(
     print(
         f"[w4a8-moe] ready: budget={effective_budget_gib:.2f}GiB "
         f"non_expert={info['non_expert_gib']:.2f}GiB "
-        f"moe_gpu={info['gpu_moe_layers']}/{info['total_moe_layers']} moe_cpu_pinned={info['cpu_moe_layers']} "
+        f"moe_gpu={info['gpu_moe_layers']}/{info['total_moe_layers']} moe_cpu={info['cpu_moe_layers']} "
         f"({info['per_moe_layer_gib']:.3f}GiB/layer) kernels={active_kernels or 'reference'}{extra}",
         flush=True,
     )

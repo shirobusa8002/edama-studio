@@ -142,6 +142,27 @@ pip install -e .
 
 `uv` を使う場合も同じ環境で `uv pip install -e .` を実行できます。
 
+#### macOS（Apple Silicon）
+
+macOS 14 以降の Apple Silicon では、PyTorch の MPS を使って非 Expert 層を Apple GPU で実行し、量子化された MoE Expert は共有メモリ上に置いて CPU で計算します。Python 3.11 以降と、CPU カーネルのビルドに使う Xcode Command Line Tools が必要です。
+
+```bash
+xcode-select --install  # 未導入の場合
+git clone https://github.com/yebisu0529-ship-it/edama-studio.git
+cd edama-studio
+python3 -m venv .venv
+source .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install -e .
+edama-studio --preload rp-ternary --open-browser
+```
+
+- 厳密 3 値化 RP モデルは初回に約 12.2 GiB をダウンロードします。モデル、依存パッケージ、一時ファイルのため十分な空き容量が必要です。モデルのキャッシュ先は起動前に `HF_HOME` 環境変数で変更できます。
+- Apple GPU と CPU はシステムメモリを共有します。モデル本体に加え、OS、コンテキスト、Engram、学習時の勾配などの余裕が必要です。必要量と速度はモデル・入力長・実行する機能で変わります。
+- `--vram-budget-gib` は CUDA 用の Expert 配置設定で、MPS のメモリ上限にはなりません。Mac では Expert を CPU に配置します。CUDA Graph と CUDA 専用の高速カーネルは使用しません。
+- GPU が使えない環境や macOS 13 以前では CPU が選択されます。`--cpu-only` を付けると、画面から後で読み込むモデルも含めて CPU のみで実行します。CPU 実行の速度と必要メモリは環境によって大きく変わります。
+- LoRA 学習には MPS または CUDA が必要です。学習は別プロセスでモデルを読み込むため、推論モデルと同時に置くと共有メモリを多く使います。必要に応じて画面から推論モデルをアンロードしてから学習してください。MPS 利用時は VRAM の空き容量による事前検査は行いません。
+
 #### Windows（PowerShell）
 
 通常の `uv pip install -e .` や `pip install -e .` では CPU 専用版の PyTorch が入ることがあるため、必ず CUDA 版（例 `cu128`）を明示指定してインストールします。

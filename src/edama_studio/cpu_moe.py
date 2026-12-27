@@ -501,7 +501,7 @@ def install_hybrid_cpu_moe_patches(
         max_cpu_tokens=_DEFAULT_CPU_TOKENS if max_cpu_batch_tokens is None else int(max_cpu_batch_tokens),
         host=_HostBuffers() if on_gpu else None,
     )
-    residency_on_cpu = "cpu_simd" if kernel is not None else ("cpu_pinned_gpu_bmm" if on_gpu else "cpu_pytorch")
+    residency_on_cpu = ("cpu_simd" if kernel.has_avx2_fma else "cpu_native") if kernel is not None else ("cpu_pinned_gpu_bmm" if on_gpu else "cpu_pytorch")
     layers: list[_OffloadedLayer] = []
     gpu_modules: list[QuantizedExperts] = []
     gpu_layers = 0

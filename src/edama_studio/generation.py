@@ -411,7 +411,12 @@ def stream_chat_events(
             engram_ctx = sidecar.attach(model) if sidecar is not None else nullcontext()
             # A seeded request restores the random state afterwards, so later replies without a seed stay random.
             seeded = sampling.seed is not None
-            rng_ctx = torch.random.fork_rng(devices=[dev] if dev.type == "cuda" else [], enabled=seeded)
+            rng_device = dev.type if dev.type in ("cuda", "mps") else "cuda"
+            rng_ctx = torch.random.fork_rng(
+                devices=[dev] if dev.type == "cuda" else ([0] if dev.type == "mps" else []),
+                device_type=rng_device,
+                enabled=seeded,
+            )
             with engram_ctx, rng_ctx, torch.no_grad():
                 if seeded:
                     torch.manual_seed(sampling.seed)

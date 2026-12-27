@@ -9,6 +9,7 @@ import random
 import shutil
 import threading
 import time
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -55,6 +56,19 @@ def assert_gpu0_preflight(min_free_gib: float) -> None:
         raise RuntimeError(
             f"Insufficient free VRAM on cuda:0: {free_gib:.2f} GiB < required {min_free_gib:.1f} GiB."
         )
+
+
+def _training_device() -> torch.device:
+    if torch.cuda.is_available():
+        return torch.device("cuda:0")
+    mps = getattr(torch.backends, "mps", None)
+    if mps is not None and mps.is_available() and mps.is_macos_or_newer(14, 0):
+        return torch.device("mps")
+    raise RuntimeError("LoRA training requires CUDA or Apple MPS on macOS 14 or newer.")
+
+
+def _training_autocast(device: torch.device):
+    return torch.amp.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" else nullcontext()
 
 
 def _start_cache_dropper(interval: float = 20.0) -> threading.Event:
@@ -229,7 +243,7 @@ def evaluate_loss(
             pad_to_multiple_of=pad_to_multiple_of,
         )
         batch = {k: v.to(device, non_blocking=True) for k, v in batch.items()}
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        with _training_autocast(device):
             nll_sum, supervised = compute_chunked_causal_lm_loss(
                 model,
                 batch["input_ids"],
@@ -237,7 +251,7 @@ def evaluate_loss(
                 batch["labels"],
                 chunk_size=512,
             )
-        if b_idx == 0:
+        if b_idx == 0 and device.type == "cuda":
             free_g = torch.cuda.mem_get_info(0)[0] / (1024**3)
             alloc_g = torch.cuda.memory_allocated(0) / (1024**3)
             res_g = torch.cuda.memory_reserved(0) / (1024**3)
@@ -367,8 +381,11 @@ def load_base_model(
     low_vram: bool = False,
     vram_budget_gib: float | None = None,
     headroom_gib: float | None = None,
+    compute_device: str | torch.device | None = None,
 ) -> torch.nn.Module:
-    enforce_single_gpu0()
+    device = torch.device(compute_device) if compute_device is not None else _training_device()
+    if device.type == "cuda":
+        enforce_single_gpu0()
     if device_index != 0:
         raise RuntimeError(f"Only device_index=0 is permitted, got {device_index}.")
     prequant = _is_prequantized_model_ref(model_name)
@@ -380,6 +397,7 @@ def load_base_model(
             model_name,
             vram_budget_gib=vram_budget_gib,
             device_index=device_index,
+            compute_device=device,
             **hr_kwargs,
         )
     if prequant == "w4a8":
@@ -389,9 +407,10 @@ def load_base_model(
             model_name,
             vram_budget_gib=vram_budget_gib,
             device_index=device_index,
+            compute_device=device,
             **hr_kwargs,
         )
-    if low_vram or vram_budget_gib is not None:
+    if low_vram or vram_budget_gib is not None or device.type != "cuda":
         from edama_ft.compact_moe import load_compact_edama_model
 
         return load_compact_edama_model(
@@ -399,6 +418,7 @@ def load_base_model(
             vram_budget_gib=vram_budget_gib,
             low_vram=True,
             device_index=device_index,
+            compute_device=device,
             **hr_kwargs,
         )
     active_kernels = activate_hub_mamba_kernels()
@@ -448,7 +468,7 @@ def _build_metrics_payload(
         "best_step": best_step,
         "total_opt_steps": opt_step,
         "elapsed_seconds": elapsed_s,
-        "peak_vram_gib": torch.cuda.max_memory_allocated(0) / (1024**3),
+        "peak_vram_gib": torch.cuda.max_memory_allocated(0) / (1024**3) if torch.cuda.is_available() else None,
         "history": history,
     }
 
@@ -480,7 +500,7 @@ def _run_token_weighted_window(
     window_attn = 0
     for batch_cpu, mb_sup in zip(collated, mb_sup_counts):
         batch = {k: v.to(device, non_blocking=True) for k, v in batch_cpu.items()}
-        with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        with _training_autocast(device):
             loss_sum, sup_actual = compute_chunked_causal_lm_loss(
                 model,
                 batch["input_ids"],
@@ -505,13 +525,17 @@ def train_lora(
 ) -> dict[str, Any]:
     random.seed(cfg.seed)
     torch.manual_seed(cfg.seed)
-    torch.cuda.manual_seed_all(cfg.seed)
+    device = _training_device()
+    if device.type == "cuda":
+        torch.cuda.manual_seed_all(cfg.seed)
 
     is_prequant = _is_prequantized_model_ref(cfg.base_model) is not None
     is_low_vram = bool(cfg.low_vram or cfg.vram_budget_gib is not None or is_prequant)
     req_free = min(cfg.min_free_vram_gib, max(12.0, (cfg.vram_budget_gib or 15.5) - 1.5)) if is_low_vram else cfg.min_free_vram_gib
-    assert_gpu0_preflight(req_free)
-    device = torch.device("cuda:0")
+    if device.type == "cuda":
+        assert_gpu0_preflight(req_free)
+    else:
+        print("[preflight] Apple GPU (MPS); GPU and CPU share system memory", flush=True)
     output_dir = Path(cfg.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
     ckpt_dir = output_dir / "last_checkpoint"
@@ -537,6 +561,7 @@ def train_lora(
             device_index=0,
             low_vram=cfg.low_vram,
             vram_budget_gib=cfg.vram_budget_gib,
+            compute_device=device,
         )
     )
     if can_resume:
@@ -613,8 +638,10 @@ def train_lora(
         resume_next_win = int(resume_state.get("next_win_start", 0))
         if resume_state.get("torch_rng_state") is not None:
             torch.set_rng_state(resume_state["torch_rng_state"])
-        if resume_state.get("cuda_rng_state") is not None:
+        if device.type == "cuda" and resume_state.get("cuda_rng_state") is not None:
             torch.cuda.set_rng_state(resume_state["cuda_rng_state"], device=0)
+        if device.type == "mps" and resume_state.get("mps_rng_state") is not None:
+            torch.mps.set_rng_state(resume_state["mps_rng_state"])
         print(
             f"[resume] step={opt_step}/{total_opt_steps} epoch={epoch} next_win={resume_next_win} "
             f"best_val={best_val_loss:.4f} (step={best_step})"
@@ -693,12 +720,13 @@ def train_lora(
             if opt_step == 1 or opt_step % 10 == 0 or opt_step == total_opt_steps:
                 now = time.perf_counter()
                 tok_s = running_tokens / max(1e-6, now - t_window)
-                peak_gib = torch.cuda.max_memory_allocated(0) / (1024**3)
-                res_gib = torch.cuda.memory_reserved(0) / (1024**3)
+                peak_gib = torch.cuda.max_memory_allocated(0) / (1024**3) if device.type == "cuda" else None
+                res_gib = (torch.cuda.memory_reserved(0) if device.type == "cuda" else torch.mps.driver_allocated_memory()) / (1024**3)
+                memory = f"res={res_gib:.1f}GiB" + (f" peak={peak_gib:.1f}GiB" if peak_gib is not None else "")
                 print(
                     f"[step {opt_step:04d}/{total_opt_steps:04d}] ep={epoch} "
                     f"loss={mean_loss:.4f} grad={grad_norm:.3f} lr={scheduler.get_last_lr()[0]:.2e} "
-                    f"tok/s={tok_s:,.0f} res={res_gib:.1f}GiB peak={peak_gib:.1f}GiB",
+                    f"tok/s={tok_s:,.0f} {memory}",
                     flush=True,
                 )
                 running_tokens = 0
@@ -745,7 +773,8 @@ def train_lora(
                         "epoch_rng_state": epoch_rng_state,
                         "post_epoch_rng_state": post_epoch_rng_state,
                         "torch_rng_state": torch.get_rng_state(),
-                        "cuda_rng_state": torch.cuda.get_rng_state(0),
+                        "cuda_rng_state": torch.cuda.get_rng_state(0) if device.type == "cuda" else None,
+                        "mps_rng_state": torch.mps.get_rng_state() if device.type == "mps" else None,
                         "best_val_loss": best_val_loss,
                         "best_step": best_step,
                         "baseline": baseline,
