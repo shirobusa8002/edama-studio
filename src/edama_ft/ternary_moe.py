@@ -21,6 +21,7 @@ from edama_ft.compact_moe import (
     _list_checkpoint_shards,
     _set_nested_tensor,
 )
+from edama_ft.routed_experts import QuantizedExperts, pinned_empty
 
 TERNARY_EXPERT_BUF_RE = re.compile(
     r"^model\.layers\.(?P<layer>\d+)\.mixer\.experts\.(?P<buf>up_q2|up_scales|down_q2|down_scales)$"
@@ -233,17 +234,19 @@ def _solve_ternary_chunk(
     )
 
 
-def unpack_ternary_signs(
-    qs: torch.Tensor,
-    target_device: torch.device,
-    target_dtype: torch.dtype = torch.float32,
-) -> torch.Tensor:
-    q = qs.to(device=target_device, non_blocking=True)
-    c0 = (q & 0x03).to(target_dtype) - 1.0
-    c1 = ((q >> 2) & 0x03).to(target_dtype) - 1.0
-    c2 = ((q >> 4) & 0x03).to(target_dtype) - 1.0
-    c3 = ((q >> 6) & 0x03).to(target_dtype) - 1.0
-    return torch.stack((c0, c1, c2, c3), dim=-1).reshape(*qs.shape[:-2], qs.shape[-2] * 64)
+_Q2_TABLES: dict[tuple[torch.device, torch.dtype], torch.Tensor] = {}
+
+
+def _q2_table(device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """Map every packed byte to its four weights."""
+    table = _Q2_TABLES.get((device, dtype))
+    if table is None:
+        # A table created under inference_mode could not be used by autograd later.
+        with torch.inference_mode(False), torch.no_grad():
+            codes = torch.arange(256, device=device, dtype=torch.uint8)
+            table = torch.stack([((codes >> shift) & 0x03).to(dtype) - 1.0 for shift in (0, 2, 4, 6)], dim=-1)
+        _Q2_TABLES[(device, dtype)] = table
+    return table
 
 
 def dequantize_ternary_q2(
@@ -254,11 +257,7 @@ def dequantize_ternary_q2(
 ) -> torch.Tensor:
     q = qs.to(device=target_device, non_blocking=True)
     s = scales.to(device=target_device, dtype=target_dtype, non_blocking=True)
-    c0 = (q & 0x03).to(target_dtype) - 1.0
-    c1 = ((q >> 2) & 0x03).to(target_dtype) - 1.0
-    c2 = ((q >> 4) & 0x03).to(target_dtype) - 1.0
-    c3 = ((q >> 6) & 0x03).to(target_dtype) - 1.0
-    unpacked = torch.stack((c0, c1, c2, c3), dim=-1).reshape(*s.shape, 64)
+    unpacked = F.embedding(q.int(), _q2_table(q.device, target_dtype)).reshape(*s.shape, 64)
     unpacked.mul_(s.unsqueeze(-1))
     return unpacked.reshape(*s.shape[:-1], -1)
 
@@ -515,93 +514,7 @@ def solve_gptq_ternary_group64(
     return out_qs, out_scales, stats
 
 
-class _TernaryChunkedExpertMLPFn(torch.autograd.Function):
-    # Re-dequantize per expert chunk during backward so autograd never holds all 23 BF16 expert layers in VRAM.
-    @staticmethod
-    def forward(
-        ctx,
-        x_chunk: torch.Tensor,
-        up_q2_c: torch.Tensor,
-        up_scales_c: torch.Tensor,
-        down_q2_c: torch.Tensor,
-        down_scales_c: torch.Tensor,
-        act_fn,
-        is_relu2: bool,
-    ) -> torch.Tensor:
-        dev = x_chunk.device
-        dt = x_chunk.dtype
-        w_up = dequantize_ternary_q2(up_q2_c, up_scales_c, dev, target_dtype=dt)
-        u = torch.bmm(x_chunk, w_up.transpose(1, 2))
-        del w_up
-        h = act_fn(u)
-        del u
-        w_down = dequantize_ternary_q2(down_q2_c, down_scales_c, dev, target_dtype=dt)
-        out = torch.bmm(h, w_down.transpose(1, 2))
-        del w_down, h
-        ctx.save_for_backward(x_chunk, up_q2_c, up_scales_c, down_q2_c, down_scales_c)
-        ctx.act_fn = act_fn
-        ctx.is_relu2 = is_relu2
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        x_chunk, up_q2_c, up_scales_c, down_q2_c, down_scales_c = ctx.saved_tensors
-        dev = x_chunk.device
-        dt = x_chunk.dtype
-        need_x = bool(ctx.needs_input_grad[0])
-        need_up_s = bool(ctx.needs_input_grad[2])
-        need_down_s = bool(ctx.needs_input_grad[4])
-        gy = grad_out.to(dtype=dt)
-
-        w_down = dequantize_ternary_q2(down_q2_c, down_scales_c, dev, target_dtype=dt)
-        grad_h = torch.bmm(gy, w_down)
-        del w_down
-
-        w_up = dequantize_ternary_q2(up_q2_c, up_scales_c, dev, target_dtype=dt)
-        u = torch.bmm(x_chunk, w_up.transpose(1, 2))
-        if ctx.is_relu2:
-            h = F.relu(u).square() if need_down_s else None
-            grad_u = grad_h * (2.0 * F.relu(u))
-        else:
-            with torch.enable_grad():
-                u_req = u.detach().requires_grad_(True)
-                h_req = ctx.act_fn(u_req)
-                (grad_u,) = torch.autograd.grad(h_req, u_req, grad_h)
-                h = h_req.detach() if need_down_s else None
-        del u, grad_h
-
-        grad_down_scales = None
-        if need_down_s:
-            assert h is not None
-            q_down_sign = unpack_ternary_signs(down_q2_c, dev, target_dtype=torch.float32)
-            grad_w_down = torch.bmm(gy.float().transpose(1, 2), h.float())
-            grad_down_scales = (
-                (grad_w_down * q_down_sign)
-                .reshape(down_scales_c.shape[0], down_scales_c.shape[1], down_scales_c.shape[2], 64)
-                .sum(dim=-1)
-                .to(device=down_scales_c.device, dtype=down_scales_c.dtype)
-            )
-            del q_down_sign, grad_w_down, h
-        del gy
-
-        grad_up_scales = None
-        if need_up_s:
-            q_up_sign = unpack_ternary_signs(up_q2_c, dev, target_dtype=torch.float32)
-            grad_w_up = torch.bmm(grad_u.float().transpose(1, 2), x_chunk.float())
-            grad_up_scales = (
-                (grad_w_up * q_up_sign)
-                .reshape(up_scales_c.shape[0], up_scales_c.shape[1], up_scales_c.shape[2], 64)
-                .sum(dim=-1)
-                .to(device=up_scales_c.device, dtype=up_scales_c.dtype)
-            )
-            del q_up_sign, grad_w_up
-
-        grad_x = torch.bmm(grad_u.to(dtype=w_up.dtype), w_up) if need_x else None
-        del w_up, grad_u
-        return grad_x, None, grad_up_scales, None, grad_down_scales, None, None
-
-
-class TernaryNemotronHExperts(nn.Module):
+class TernaryNemotronHExperts(QuantizedExperts):
     # Buffer names intentionally omit 'up_proj'/'down_proj' so PEFT adapts shared_experts cleanly.
     def __init__(
         self,
@@ -628,8 +541,7 @@ class TernaryNemotronHExperts(nn.Module):
         use_pin = bool(pin_memory and dev.type == "cpu" and torch.cuda.is_available())
 
         def _alloc(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
-            t = torch.empty(shape, dtype=dtype, device=dev)
-            return t.pin_memory() if use_pin else t
+            return pinned_empty(shape, dtype) if use_pin else torch.empty(shape, dtype=dtype, device=dev)
 
         n_up_groups = self.input_dim // 64
         n_down_groups = self.intermediate_dim // 64
@@ -681,105 +593,12 @@ class TernaryNemotronHExperts(nn.Module):
             )
             self.trainable_down_scales = None
 
-    def storage_bytes(self) -> int:
-        return sum(
-            t.numel() * t.element_size()
-            for t in (self.up_q2, self.up_scales, self.down_q2, self.down_scales)
-        )
+    dequantize = staticmethod(dequantize_ternary_q2)
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        top_k_index: torch.Tensor,
-        top_k_weights: torch.Tensor,
-    ) -> torch.Tensor:
-        if hidden_states.shape[0] == 0:
-            return torch.zeros_like(hidden_states)
-
-        dev = hidden_states.device
-        dt = hidden_states.dtype
-        _, top_k = top_k_index.shape
-        with torch.no_grad():
-            flat_experts = top_k_index.reshape(-1)
-            valid_mask = (flat_experts >= 0) & (flat_experts < self.num_experts)
-            valid_e = flat_experts[valid_mask]
-            if valid_e.numel() == 0:
-                return hidden_states * 0.0
-            valid_pos = torch.nonzero(valid_mask, as_tuple=False).squeeze(-1)
-            valid_tok = torch.div(valid_pos, top_k, rounding_mode="floor")
-            valid_k = valid_pos % top_k
-            valid_w = top_k_weights[valid_tok, valid_k]
-
-            order = torch.argsort(valid_e)
-            sorted_e = valid_e[order]
-            sorted_tok = valid_tok[order]
-            sorted_w = valid_w[order]
-            counts_cpu = torch.bincount(sorted_e, minlength=self.num_experts).cpu().tolist()
-
-            active: list[tuple[int, int, int]] = []
-            offset = 0
-            for e_idx, cnt in enumerate(counts_cpu):
-                if cnt > 0:
-                    active.append((e_idx, offset, cnt))
-                    offset += cnt
-            # Group experts with similar token counts to minimize bmm padding overhead.
-            active.sort(key=lambda item: item[2])
-
-        final_hidden_states = torch.zeros_like(hidden_states)
-        buf_dev = self.up_q2.device
-        up_src = self.trainable_up_scales if self.trainable_up_scales is not None else self.up_scales
-        down_src = self.trainable_down_scales if self.trainable_down_scales is not None else self.down_scales
-        scales_need_grad = bool(up_src.requires_grad or down_src.requires_grad)
-        use_autograd_fn = torch.is_grad_enabled() and (hidden_states.requires_grad or scales_need_grad)
-
-        for start in range(0, len(active), self.expert_chunk_size):
-            chunk = active[start : start + self.expert_chunk_size]
-            b_c = len(chunk)
-            max_c = max(cnt for _, _, cnt in chunk)
-            with torch.no_grad():
-                tok_grid = torch.zeros((b_c, max_c), dtype=torch.long, device=dev)
-                w_grid = torch.zeros((b_c, max_c, 1), dtype=top_k_weights.dtype, device=dev)
-                e_ids: list[int] = []
-                for row_i, (e_idx, off, cnt) in enumerate(chunk):
-                    e_ids.append(e_idx)
-                    tok_grid[row_i, :cnt] = sorted_tok[off : off + cnt]
-                    w_grid[row_i, :cnt, 0] = sorted_w[off : off + cnt]
-                e_ids_buf = torch.tensor(e_ids, dtype=torch.long, device=buf_dev)
-                up_q2_c = self.up_q2[e_ids_buf]
-                down_q2_c = self.down_q2[e_ids_buf]
-            up_sc_c = up_src[e_ids_buf]
-            down_sc_c = down_src[e_ids_buf]
-
-            x_chunk = hidden_states[tok_grid]
-            if use_autograd_fn:
-                y_chunk = _TernaryChunkedExpertMLPFn.apply(
-                    x_chunk,
-                    up_q2_c,
-                    up_sc_c,
-                    down_q2_c,
-                    down_sc_c,
-                    self.act_fn,
-                    self._is_relu2,
-                )
-            else:
-                w_up = dequantize_ternary_q2(up_q2_c, up_sc_c, dev, target_dtype=dt)
-                u = torch.bmm(x_chunk, w_up.transpose(1, 2))
-                del w_up
-                h = self.act_fn(u)
-                del u
-                w_down = dequantize_ternary_q2(down_q2_c, down_sc_c, dev, target_dtype=dt)
-                y_chunk = torch.bmm(h, w_down.transpose(1, 2))
-                del w_down, h
-
-            # Padded slots carry zero weight, so forward output and backward grad_y on padded rows are both zero.
-            weighted = y_chunk * w_grid.to(dtype=y_chunk.dtype)
-            final_hidden_states.index_add_(
-                0,
-                tok_grid.reshape(-1),
-                weighted.reshape(-1, self.input_dim).to(dtype=final_hidden_states.dtype),
-            )
-
-        return final_hidden_states
+    def matrices(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        up_scales = self.up_scales if self.trainable_up_scales is None else self.trainable_up_scales
+        down_scales = self.down_scales if self.trainable_down_scales is None else self.trainable_down_scales
+        return self.up_q2, up_scales, self.down_q2, down_scales
 
 
 def _resolve_ternary_model_dir(model_name_or_path: str) -> Path:
@@ -849,7 +668,8 @@ def load_ternary_edama_model(
 
         enforce_single_gpu0()
         free_gib = torch.cuda.mem_get_info(device_index)[0] / (1024**3)
-        effective_budget_gib = free_gib if vram_budget_gib is None else float(vram_budget_gib)
+        # A budget above the free VRAM would push the last layers into slow shared memory.
+        effective_budget_gib = free_gib if vram_budget_gib is None else min(free_gib, float(vram_budget_gib))
     else:
         effective_budget_gib = 15.0 if vram_budget_gib is None else float(vram_budget_gib)
 

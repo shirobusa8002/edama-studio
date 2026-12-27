@@ -9,10 +9,11 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from huggingface_hub import snapshot_download
 from transformers import AutoConfig, AutoModelForCausalLM
 from transformers.activations import ACT2FN
+
+from edama_ft.routed_experts import QuantizedExperts, pinned_empty
 
 _SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
     "BF16": torch.bfloat16,
@@ -53,8 +54,8 @@ def _iter_safetensors_sequential(shard_path: Path):
             if nbytes == 0:
                 yield key, torch.empty(shape, dtype=dt)
                 continue
-            buf = bytearray(nbytes)
-            view = memoryview(buf)
+            raw = torch.empty(nbytes, dtype=torch.uint8)
+            view = memoryview(raw.numpy())
             read_so_far = 0
             while read_so_far < nbytes:
                 chunk = fh.readinto(view[read_so_far:])
@@ -62,7 +63,7 @@ def _iter_safetensors_sequential(shard_path: Path):
                     raise EOFError(f"Unexpected EOF reading {key} from {shard_path}")
                 read_so_far += chunk
             cur_pos += nbytes
-            yield key, torch.frombuffer(buf, dtype=dt).reshape(shape)
+            yield key, raw.view(dt).reshape(shape)
 
 EXPERT_SINGLE_RE = re.compile(
     r"^model\.layers\.(?P<layer>\d+)\.mixer\.experts\.(?P<expert>\d+)\.(?P<proj>up_proj|down_proj)\.weight$"
@@ -111,52 +112,12 @@ def dequantize_int4_per_group(
 ) -> torch.Tensor:
     p = packed.to(device=target_device, non_blocking=True)
     s = scale.to(device=target_device, dtype=target_dtype, non_blocking=True)
-    low = (p & 0x0F).to(target_dtype) - 8.0
-    high = ((p >> 4) & 0x0F).to(target_dtype) - 8.0
-    unpacked = torch.stack((low, high), dim=-1).reshape(p.shape[0], p.shape[1], p.shape[2] * 2)
-    return (unpacked * s.unsqueeze(-1)).reshape(p.shape[0], -1)
+    unpacked = torch.stack((p & 0x0F, p >> 4), dim=-1).to(dtype=target_dtype).reshape(*s.shape, -1)
+    unpacked.sub_(8.0).mul_(s.unsqueeze(-1))
+    return unpacked.reshape(*s.shape[:-1], -1)
 
 
-class _Int4ExpertMLPFn(torch.autograd.Function):
-    # Re-dequantize per expert in backward so autograd never retains ~52 GiB of BF16 expert matrices.
-    @staticmethod
-    def forward(
-        ctx,
-        current_state: torch.Tensor,
-        up_packed_e: torch.Tensor,
-        up_scale_e: torch.Tensor,
-        down_packed_e: torch.Tensor,
-        down_scale_e: torch.Tensor,
-        act_fn,
-    ) -> torch.Tensor:
-        dev = current_state.device
-        dt = current_state.dtype
-        w_up = dequantize_int4_per_group(up_packed_e, up_scale_e, dev, target_dtype=dt)
-        h = act_fn(F.linear(current_state, w_up))
-        del w_up
-        w_down = dequantize_int4_per_group(down_packed_e, down_scale_e, dev, target_dtype=dt)
-        out = F.linear(h, w_down)
-        del w_down, h
-        ctx.save_for_backward(current_state, up_packed_e, up_scale_e, down_packed_e, down_scale_e)
-        ctx.act_fn = act_fn
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        current_state, up_packed_e, up_scale_e, down_packed_e, down_scale_e = ctx.saved_tensors
-        dev = current_state.device
-        dt = current_state.dtype
-        w_up = dequantize_int4_per_group(up_packed_e, up_scale_e, dev, target_dtype=dt)
-        w_down = dequantize_int4_per_group(down_packed_e, down_scale_e, dev, target_dtype=dt)
-        with torch.enable_grad():
-            x = current_state.detach().requires_grad_(True)
-            y = F.linear(ctx.act_fn(F.linear(x, w_up)), w_down)
-            (grad_x,) = torch.autograd.grad(y, x, grad_out.to(dtype=y.dtype))
-        del w_up, w_down, y
-        return grad_x, None, None, None, None, None
-
-
-class Int4NemotronHExperts(nn.Module):
+class Int4NemotronHExperts(QuantizedExperts):
     # Deliberately avoid attribute/submodule names 'up_proj'/'down_proj' so PEFT only adapts shared_experts.
     def __init__(
         self,
@@ -164,13 +125,16 @@ class Int4NemotronHExperts(nn.Module):
         group_size: int = 64,
         storage_device: torch.device | str = "cpu",
         pin_memory: bool = False,
+        expert_chunk_size: int = 8,
     ) -> None:
         super().__init__()
         self.num_experts = int(config.n_routed_experts)
         self.input_dim = int(config.moe_latent_size if config.moe_latent_size is not None else config.hidden_size)
         self.intermediate_dim = int(config.moe_intermediate_size)
+        self._is_relu2 = config.mlp_hidden_act == "relu2"
         self.act_fn = ACT2FN[config.mlp_hidden_act]
         self.group_size = int(group_size)
+        self.expert_chunk_size = max(1, int(expert_chunk_size))
         self.g_up = effective_group_size(self.input_dim, self.group_size)
         self.g_down = effective_group_size(self.intermediate_dim, self.group_size)
 
@@ -178,8 +142,7 @@ class Int4NemotronHExperts(nn.Module):
         use_pin = bool(pin_memory and dev.type == "cpu" and torch.cuda.is_available())
 
         def _alloc(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
-            t = torch.empty(shape, dtype=dtype, device=dev)
-            return t.pin_memory() if use_pin else t
+            return pinned_empty(shape, dtype) if use_pin else torch.empty(shape, dtype=dtype, device=dev)
 
         n_up_groups = self.input_dim // self.g_up
         n_down_groups = self.intermediate_dim // self.g_down
@@ -227,41 +190,10 @@ class Int4NemotronHExperts(nn.Module):
         else:
             raise ValueError(f"Unsupported expert projection name: {proj_name!r}")
 
-    def storage_bytes(self) -> int:
-        return sum(
-            t.numel() * t.element_size()
-            for t in (self.up_packed, self.up_scales, self.down_packed, self.down_scales)
-        )
+    dequantize = staticmethod(dequantize_int4_per_group)
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        top_k_index: torch.Tensor,
-        top_k_weights: torch.Tensor,
-    ) -> torch.Tensor:
-        final_hidden_states = torch.zeros_like(hidden_states)
-        with torch.no_grad():
-            expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
-            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
-
-        for hit in expert_hit:
-            e_idx = int(hit[0].item())
-            if e_idx == self.num_experts:
-                continue
-            top_k_pos, token_idx = torch.where(expert_mask[e_idx])
-            current_state = hidden_states[token_idx]
-            expert_out = _Int4ExpertMLPFn.apply(
-                current_state,
-                self.up_packed[e_idx],
-                self.up_scales[e_idx],
-                self.down_packed[e_idx],
-                self.down_scales[e_idx],
-                self.act_fn,
-            )
-            weighted = expert_out * top_k_weights[token_idx, top_k_pos, None].to(expert_out.dtype)
-            final_hidden_states.index_add_(0, token_idx, weighted.to(final_hidden_states.dtype))
-
-        return final_hidden_states
+    def matrices(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.up_packed, self.up_scales, self.down_packed, self.down_scales
 
 
 def _resolve_model_dir(model_name_or_path: str) -> Path:
@@ -375,7 +307,8 @@ def load_compact_edama_model(
 
         enforce_single_gpu0()
         free_gib = torch.cuda.mem_get_info(device_index)[0] / (1024**3)
-        effective_budget_gib = free_gib if vram_budget_gib is None else float(vram_budget_gib)
+        # A budget above the free VRAM would push the last layers into slow shared memory.
+        effective_budget_gib = free_gib if vram_budget_gib is None else min(free_gib, float(vram_budget_gib))
     else:
         effective_budget_gib = 16.0 if vram_budget_gib is None else float(vram_budget_gib)
 

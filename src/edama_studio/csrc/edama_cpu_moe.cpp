@@ -1,18 +1,31 @@
+// CPU kernels for MoE layers that stay in system RAM.
+//
+// Every expert is an `up` matrix (M rows x K) and a `down` matrix (K rows x M), stored in groups of 64 weights:
+//   ternary  4 codes per byte, {0, 1, 2} -> {-1, 0, +1}, one FP16 scale per group
+//   INT4     2 codes per byte, {0 .. 15} -> {-8 .. 7},   one BF16 scale per group
+// For each token: out = sum over its top_k experts of weight * down(act(up(x))).
+
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <functional>
 #include <mutex>
+#include <new>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
-#if defined(__AVX2__) && defined(__FMA__)
+#if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
-#define EDAMA_HAS_AVX2_FMA 1
+#endif
+
+#if (defined(__AVX2__) && defined(__FMA__) && defined(__F16C__)) || (defined(_MSC_VER) && defined(__AVX2__))
+#define EDAMA_AVX2 1
 #else
-#define EDAMA_HAS_AVX2_FMA 0
+#define EDAMA_AVX2 0
 #endif
 
 #if defined(_WIN32)
@@ -23,613 +36,772 @@
 
 namespace {
 
-class PersistentPool {
+constexpr int kGroup = 64;
+constexpr int kTileRows = 16;
+constexpr int kMaxGroups = 128;
+constexpr int kMaxTopK = 32;
+
+inline void cpu_relax() {
+#if defined(__x86_64__) || defined(_M_X64)
+    _mm_pause();
+#else
+    std::this_thread::yield();
+#endif
+}
+
+// Runs one job at a time on up to `size()` threads, the caller included. Workers spin briefly, then sleep.
+class WorkerPool {
 public:
-    explicit PersistentPool(int32_t workers) : num_workers_(std::max(1, workers)) {
-        if (num_workers_ > 1) {
-            threads_.reserve(static_cast<size_t>(num_workers_ - 1));
-            for (int32_t wid = 1; wid < num_workers_; ++wid) {
-                threads_.emplace_back([this, wid]() { worker_loop(wid); });
-            }
+    explicit WorkerPool(int threads) : slots_(static_cast<size_t>(std::max(1, threads))) {
+        for (int id = 1; id < size(); ++id) {
+            std::thread([this, id] { worker_loop(id); }).detach();
         }
     }
 
-    ~PersistentPool() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            stop_ = true;
-            ++epoch_;
-        }
-        cv_start_.notify_all();
-        for (auto& t : threads_) {
-            if (t.joinable()) t.join();
-        }
-    }
+    int size() const { return static_cast<int>(slots_.size()); }
 
-    int32_t num_workers() const { return num_workers_; }
-
-    template <typename Fn>
-    void parallel_for(int32_t active_threads, Fn&& fn) {
-        int32_t use_t = std::clamp(active_threads, 1, num_workers_);
-        if (use_t <= 1) {
+    template <class Fn>
+    void run(int threads, Fn&& fn) {
+        threads = std::clamp(threads, 1, size());
+        if (threads == 1) {
             fn(0, 1);
             return;
         }
-        std::function<void(int32_t, int32_t)> task = std::forward<Fn>(fn);
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            job_ = &task;
-            active_workers_ = use_t;
-            remaining_ = use_t - 1;
-            ++epoch_;
+        using Closure = std::remove_reference_t<Fn>;
+        std::lock_guard<std::mutex> one_job(job_mu_);
+        job_ctx_ = const_cast<void*>(static_cast<const void*>(std::addressof(fn)));
+        job_fn_ = [](void* ctx, int id, int total) { (*static_cast<Closure*>(ctx))(id, total); };
+        job_threads_ = threads;
+        remaining_.store(threads - 1, std::memory_order_relaxed);
+        for (int id = 1; id < threads; ++id) {
+            slots_[id].epoch.fetch_add(1, std::memory_order_seq_cst);
         }
-        cv_start_.notify_all();
-        task(0, use_t);
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_done_.wait(lk, [this]() { return remaining_ == 0; });
-        job_ = nullptr;
+        for (int id = 1; id < threads; ++id) {
+            Slot& slot = slots_[id];
+            if (slot.asleep.load(std::memory_order_seq_cst)) {
+                std::lock_guard<std::mutex> lock(slot.mu);
+                slot.cv.notify_one();
+            }
+        }
+        fn(0, threads);
+        for (int spin = 0; spin < kSpins; ++spin) {
+            if (remaining_.load(std::memory_order_acquire) == 0) {
+                return;
+            }
+            cpu_relax();
+        }
+        std::unique_lock<std::mutex> lock(done_mu_);
+        caller_asleep_.store(true, std::memory_order_seq_cst);
+        done_cv_.wait(lock, [this] { return remaining_.load(std::memory_order_seq_cst) == 0; });
+        caller_asleep_.store(false, std::memory_order_relaxed);
     }
 
 private:
-    void worker_loop(int32_t wid) {
-        uint64_t seen_epoch = 0;
-        for (;;) {
-            const std::function<void(int32_t, int32_t)>* cur_job = nullptr;
-            int32_t cur_active = 1;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_start_.wait(lk, [this, seen_epoch]() { return epoch_ != seen_epoch; });
-                seen_epoch = epoch_;
-                if (stop_) return;
-                cur_job = job_;
-                cur_active = active_workers_;
+    static constexpr int kSpins = 4096;
+
+    struct alignas(64) Slot {
+        std::atomic<uint64_t> epoch{0};
+        std::atomic<bool> asleep{false};
+        std::mutex mu;
+        std::condition_variable cv;
+    };
+
+    void worker_loop(int id) {
+        Slot& slot = slots_[id];
+        for (uint64_t seen = 0;; ++seen) {
+            const auto has_job = [&] { return slot.epoch.load(std::memory_order_seq_cst) != seen; };
+            for (int spin = 0; spin < kSpins && !has_job(); ++spin) {
+                cpu_relax();
             }
-            if (cur_job != nullptr && wid < cur_active) {
-                (*cur_job)(wid, cur_active);
-                std::lock_guard<std::mutex> lk(mu_);
-                --remaining_;
-                if (remaining_ == 0) {
-                    cv_done_.notify_one();
-                }
+            if (!has_job()) {
+                std::unique_lock<std::mutex> lock(slot.mu);
+                slot.asleep.store(true, std::memory_order_seq_cst);
+                slot.cv.wait(lock, has_job);
+                slot.asleep.store(false, std::memory_order_relaxed);
+            }
+            job_fn_(job_ctx_, id, job_threads_);
+            if (remaining_.fetch_sub(1, std::memory_order_seq_cst) == 1 &&
+                caller_asleep_.load(std::memory_order_seq_cst)) {
+                std::lock_guard<std::mutex> lock(done_mu_);
+                done_cv_.notify_one();
             }
         }
     }
 
-    int32_t num_workers_;
-    int32_t active_workers_ = 1;
-    int32_t remaining_ = 0;
-    uint64_t epoch_ = 0;
-    bool stop_ = false;
-    const std::function<void(int32_t, int32_t)>* job_ = nullptr;
-    std::mutex mu_;
-    std::condition_variable cv_start_;
-    std::condition_variable cv_done_;
-    std::vector<std::thread> threads_;
+    std::vector<Slot> slots_;
+    std::mutex job_mu_;
+    void* job_ctx_ = nullptr;
+    void (*job_fn_)(void*, int, int) = nullptr;
+    int job_threads_ = 1;
+    alignas(64) std::atomic<int> remaining_{0};
+    std::atomic<bool> caller_asleep_{false};
+    std::mutex done_mu_;
+    std::condition_variable done_cv_;
 };
 
-PersistentPool& global_pool() {
-    static PersistentPool pool([]() {
-        unsigned hc = std::thread::hardware_concurrency();
-        if (hc == 0) hc = 1;
-        return std::min<int32_t>(static_cast<int32_t>(hc), 32);
-    }());
-    return pool;
+int hardware_threads() {
+    static const int n = static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+    return n;
 }
 
-uint32_t g_fp16_to_fp32_bits[65536];
-std::once_flag g_fp16_init_flag;
+WorkerPool& pool() {
+    // Never destroyed: joining workers from a static destructor can deadlock at interpreter exit.
+    static WorkerPool& instance = *new WorkerPool(std::min(hardware_threads(), 16));
+    return instance;
+}
 
-inline void init_fp16_table() {
-    std::call_once(g_fp16_init_flag, []() {
-        for (uint32_t h = 0; h < 65536; ++h) {
-            uint32_t sign = (h & 0x8000u) << 16;
-            uint32_t exp = (h >> 10) & 0x1Fu;
-            uint32_t mant = h & 0x03FFu;
-            uint32_t f = 0;
-            if (exp == 0) {
-                if (mant == 0) {
-                    f = sign;
-                } else {
-                    exp = 1;
-                    while ((mant & 0x0400u) == 0) {
-                        mant <<= 1;
-                        --exp;
-                    }
-                    mant &= 0x03FFu;
-                    f = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
-                }
-            } else if (exp == 31) {
-                f = sign | 0x7F800000u | (mant << 13);
-            } else {
-                f = sign | ((exp + (127u - 15u)) << 23) | (mant << 13);
-            }
-            g_fp16_to_fp32_bits[h] = f;
+// One or two tokens are limited by RAM bandwidth, so more than 8 threads only adds synchronisation.
+int pick_threads(int requested, int tokens) {
+    const int budget = requested > 0 ? requested : std::max(1, hardware_threads() / 2);
+    const int useful = tokens <= 2 ? 8 : std::min(16, 8 + (tokens - 2) * 8 / 6);
+    return std::clamp(std::min(budget, useful), 1, pool().size());
+}
+
+template <class Fn>
+void parallel_chunks(int threads, int n, Fn&& fn) {
+    pool().run(std::min(threads, n), [&](int id, int total) {
+        const int begin = static_cast<int>(static_cast<int64_t>(n) * id / total);
+        const int end = static_cast<int>(static_cast<int64_t>(n) * (id + 1) / total);
+        if (begin < end) {
+            fn(begin, end);
         }
     });
 }
 
-inline float fp16_to_f32(uint16_t h) {
-    float out;
-    std::memcpy(&out, &g_fp16_to_fp32_bits[h], sizeof(float));
-    return out;
-}
-
-inline float bf16_to_f32(uint16_t b) {
-    uint32_t bits = static_cast<uint32_t>(b) << 16;
-    float out;
-    std::memcpy(&out, &bits, sizeof(float));
-    return out;
-}
-
-inline float apply_act(float u, int32_t is_relu2) {
-    if (is_relu2) {
-        return (u > 0.0f) ? (u * u) : 0.0f;
-    }
-    return u / (1.0f + std::exp(-u));
-}
-
-inline void quantize_a8_row(const float* src, float* dst, int32_t n) {
-    float amax = 0.0f;
-    for (int32_t i = 0; i < n; ++i) {
-        float av = std::fabs(src[i]);
-        if (av > amax) amax = av;
-    }
-    float sx = amax / 127.0f;
-    if (sx < 1e-12f) sx = 1e-12f;
-    float inv_sx = 1.0f / sx;
-    for (int32_t i = 0; i < n; ++i) {
-        float q = std::rint(src[i] * inv_sx);
-        if (q < -127.0f) q = -127.0f;
-        if (q > 127.0f) q = 127.0f;
-        dst[i] = q * sx;
-    }
-}
-
-inline void deinterleave4(const float* v, int32_t d, float* v0, float* v1, float* v2, float* v3) {
-    int32_t nb = d >> 2;
-    for (int32_t i = 0; i < nb; ++i) {
-        int32_t base = i << 2;
-        v0[i] = v[base + 0];
-        v1[i] = v[base + 1];
-        v2[i] = v[base + 2];
-        v3[i] = v[base + 3];
-    }
-}
-
-inline void deinterleave2(const float* v, int32_t d, float* v0, float* v1) {
-    int32_t nb = d >> 1;
-    for (int32_t i = 0; i < nb; ++i) {
-        int32_t base = i << 1;
-        v0[i] = v[base + 0];
-        v1[i] = v[base + 1];
-    }
-}
-
-#if EDAMA_HAS_AVX2_FMA
-inline float hsum256(__m256 x) {
-    __m128 hi = _mm256_extractf128_ps(x, 1);
-    __m128 lo = _mm256_castps256_ps128(x);
-    __m128 s = _mm_add_ps(lo, hi);
-    __m128 shuf = _mm_movehdup_ps(s);
-    __m128 s2 = _mm_add_ps(s, shuf);
-    shuf = _mm_movehl_ps(shuf, s2);
-    __m128 s3 = _mm_add_ss(s2, shuf);
-    return _mm_cvtss_f32(s3);
-}
-
-inline float dot_q2_group64_row_avx2(
-    const uint8_t* q_row,
-    const uint16_t* s_row,
-    int32_t n_groups,
-    const float* v0,
-    const float* v1,
-    const float* v2,
-    const float* v3
-) {
-    const __m128i mask3 = _mm_set1_epi8(0x03);
-    const __m128i ones = _mm_set1_epi8(0x01);
-    __m256 acc = _mm256_setzero_ps();
-
-    for (int32_t g = 0; g < n_groups; ++g) {
-        int32_t qb = g << 4;
-        __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q_row + qb));
-        __m128i c0 = _mm_sub_epi8(_mm_and_si128(raw, mask3), ones);
-        __m128i c1 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 2), mask3), ones);
-        __m128i c2 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), mask3), ones);
-        __m128i c3 = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 6), mask3), ones);
-
-        __m256 gacc = _mm256_setzero_ps();
-
-        gacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c0)), _mm256_loadu_ps(v0 + qb), gacc);
-        gacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(c0, 8))), _mm256_loadu_ps(v0 + qb + 8), gacc);
-
-        gacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c1)), _mm256_loadu_ps(v1 + qb), gacc);
-        gacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(c1, 8))), _mm256_loadu_ps(v1 + qb + 8), gacc);
-
-        gacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c2)), _mm256_loadu_ps(v2 + qb), gacc);
-        gacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(c2, 8))), _mm256_loadu_ps(v2 + qb + 8), gacc);
-
-        gacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(c3)), _mm256_loadu_ps(v3 + qb), gacc);
-        gacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(c3, 8))), _mm256_loadu_ps(v3 + qb + 8), gacc);
-
-        float scale = fp16_to_f32(s_row[g]);
-        acc = _mm256_fmadd_ps(gacc, _mm256_set1_ps(scale), acc);
-    }
-    return hsum256(acc);
-}
-
-inline float dot_int4_group64_row_avx2(
-    const uint8_t* p_row,
-    const uint16_t* s_row,
-    int32_t n_groups,
-    const float* v0,
-    const float* v1
-) {
-    const __m128i mask_f = _mm_set1_epi8(0x0F);
-    const __m128i eight = _mm_set1_epi8(0x08);
-    __m256 acc = _mm256_setzero_ps();
-
-    for (int32_t g = 0; g < n_groups; ++g) {
-        int32_t qb = g << 5;
-        __m256 gacc = _mm256_setzero_ps();
-
-        for (int32_t h = 0; h < 2; ++h) {
-            int32_t off = qb + (h << 4);
-            __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p_row + off));
-            __m128i lo = _mm_sub_epi8(_mm_and_si128(raw, mask_f), eight);
-            __m128i hi = _mm_sub_epi8(_mm_and_si128(_mm_srli_epi16(raw, 4), mask_f), eight);
-
-            gacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(lo)), _mm256_loadu_ps(v0 + off), gacc);
-            gacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(lo, 8))), _mm256_loadu_ps(v0 + off + 8), gacc);
-            gacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi)), _mm256_loadu_ps(v1 + off), gacc);
-            gacc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi, 8))), _mm256_loadu_ps(v1 + off + 8), gacc);
+template <class Fn>
+void parallel_tiles(int threads, int64_t n, Fn&& fn) {
+    alignas(64) std::atomic<int64_t> next{0};
+    const int64_t grain = std::clamp<int64_t>(n / (threads * 16), 1, 16);
+    pool().run(threads, [&](int, int) {
+        for (int64_t begin; (begin = next.fetch_add(grain, std::memory_order_relaxed)) < n;) {
+            for (int64_t i = begin; i < std::min(begin + grain, n); ++i) {
+                fn(i);
+            }
         }
+    });
+}
 
-        float scale = bf16_to_f32(s_row[g]);
-        acc = _mm256_fmadd_ps(gacc, _mm256_set1_ps(scale), acc);
+class Scratch {
+public:
+    ~Scratch() { release(); }
+
+    void reserve(size_t bytes) {
+        used_ = 0;
+        if (bytes > capacity_) {
+            release();
+            data_ = static_cast<char*>(::operator new(bytes, std::align_val_t{64}));
+            capacity_ = bytes;
+        }
     }
-    return hsum256(acc);
+
+    template <class T>
+    static size_t bytes_for(size_t count) {
+        return (count * sizeof(T) + 63) & ~size_t{63};
+    }
+
+    template <class T>
+    T* take(size_t count) {
+        T* ptr = reinterpret_cast<T*>(data_ + used_);
+        used_ += bytes_for<T>(count);
+        return ptr;
+    }
+
+private:
+    void release() {
+        ::operator delete(data_, std::align_val_t{64});
+        data_ = nullptr;
+        capacity_ = 0;
+    }
+
+    char* data_ = nullptr;
+    size_t capacity_ = 0;
+    size_t used_ = 0;
+};
+
+Scratch& thread_scratch() {
+    thread_local Scratch scratch;
+    return scratch;
+}
+
+float fp16_to_f32(uint16_t h) {
+    const int exponent = (h >> 10) & 0x1F;
+    const float mantissa = static_cast<float>(h & 0x3FF);
+    const float magnitude = exponent == 31 ? (mantissa != 0.0f ? NAN : INFINITY)
+                            : exponent == 0 ? std::ldexp(mantissa, -24)
+                                            : std::ldexp(mantissa + 1024.0f, exponent - 25);
+    return (h & 0x8000) ? -magnitude : magnitude;
+}
+
+float bf16_to_f32(uint16_t b) {
+    const uint32_t bits = static_cast<uint32_t>(b) << 16;
+    float value;
+    std::memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+void load_fp16_scales(const uint16_t* src, int n, float* dst) {
+    int i = 0;
+#if EDAMA_AVX2
+    for (; i + 8 <= n; i += 8) {
+        _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i))));
+    }
+#endif
+    for (; i < n; ++i) {
+        dst[i] = fp16_to_f32(src[i]);
+    }
+}
+
+void load_bf16_scales(const uint16_t* src, int n, float* dst) {
+    for (int i = 0; i < n; ++i) {
+        dst[i] = bf16_to_f32(src[i]);
+    }
+}
+
+// An activation vector rearranged so that code plane `c` of a group is contiguous.
+// `bias[g]` corrects for the -8 offset of unsigned INT4 codes, `gain` undoes the A8 quantisation.
+template <class T>
+struct Packed {
+    T* data;
+    float* bias;
+    float* gain;
+
+    const T* at(size_t row, int groups) const { return data + row * groups * kGroup; }
+    const float* bias_at(size_t row, int groups) const { return bias + row * groups; }
+};
+
+template <int kPlanes, class T>
+void pack_planes(const T* src, int groups, T* dst) {
+    constexpr int kPer = kGroup / kPlanes;
+    for (int g = 0; g < groups; ++g, src += kGroup, dst += kGroup) {
+        for (int c = 0; c < kPlanes; ++c) {
+            for (int i = 0; i < kPer; ++i) {
+                dst[c * kPer + i] = src[i * kPlanes + c];
+            }
+        }
+    }
+}
+
+#if EDAMA_AVX2
+inline float hsum(__m256 v) {
+    __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+    return _mm_cvtss_f32(_mm_add_ss(s, _mm_movehdup_ps(s)));
+}
+
+inline __m256i widen_u8(const uint8_t* src) {
+    return _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(src)));
 }
 #endif
 
-inline float dot_q2_group64_row_scalar(
-    const uint8_t* q_row,
-    const uint16_t* s_row,
-    int32_t n_groups,
-    const float* v0,
-    const float* v1,
-    const float* v2,
-    const float* v3
-) {
-    float acc = 0.0f;
-    for (int32_t g = 0; g < n_groups; ++g) {
-        int32_t qb = g << 4;
-        float gacc = 0.0f;
-        for (int32_t b = 0; b < 16; ++b) {
-            uint8_t byte = q_row[qb + b];
-            float c0 = static_cast<float>(static_cast<int32_t>(byte & 0x03u) - 1);
-            float c1 = static_cast<float>(static_cast<int32_t>((byte >> 2) & 0x03u) - 1);
-            float c2 = static_cast<float>(static_cast<int32_t>((byte >> 4) & 0x03u) - 1);
-            float c3 = static_cast<float>(static_cast<int32_t>((byte >> 6) & 0x03u) - 1);
-            gacc += c0 * v0[qb + b] + c1 * v1[qb + b] + c2 * v2[qb + b] + c3 * v3[qb + b];
+inline float dot(const float* a, const float* b, int n) {
+    float sum = 0.0f;
+    int i = 0;
+#if EDAMA_AVX2
+    __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
+    for (; i + 32 <= n; i += 32) {
+        for (int k = 0; k < 4; ++k) {
+            acc[k] = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8 * k), _mm256_loadu_ps(b + i + 8 * k), acc[k]);
         }
-        acc += gacc * fp16_to_f32(s_row[g]);
     }
-    return acc;
+    for (; i + 8 <= n; i += 8) {
+        acc[0] = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), acc[0]);
+    }
+    sum = hsum(_mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3])));
+#endif
+    for (; i < n; ++i) {
+        sum += a[i] * b[i];
+    }
+    return sum;
 }
 
-inline float dot_int4_group64_row_scalar(
-    const uint8_t* p_row,
-    const uint16_t* s_row,
-    int32_t n_groups,
-    const float* v0,
-    const float* v1
-) {
-    float acc = 0.0f;
-    for (int32_t g = 0; g < n_groups; ++g) {
-        int32_t qb = g << 5;
-        float gacc = 0.0f;
-        for (int32_t b = 0; b < 32; ++b) {
-            uint8_t byte = p_row[qb + b];
-            float lo = static_cast<float>(static_cast<int32_t>(byte & 0x0Fu) - 8);
-            float hi = static_cast<float>(static_cast<int32_t>((byte >> 4) & 0x0Fu) - 8);
-            gacc += lo * v0[qb + b] + hi * v1[qb + b];
-        }
-        acc += gacc * bf16_to_f32(s_row[g]);
-    }
-    return acc;
-}
+// Each format provides `block<NR, NT>`: NR consecutive weight rows times NT activation vectors.
+struct TernaryF32 {
+    using Elem = float;
+    static constexpr int kRowBytesPerGroup = 16;
+    static constexpr bool kHasBias = false;
 
-struct ActivePair {
-    int32_t tok;
-    int32_t exp;
-    float w;
+    static void load_scales(const uint16_t* src, int n, float* dst) { load_fp16_scales(src, n, dst); }
+
+    static void pack(const float* x, int groups, float* dst, float*, float*) { pack_planes<4>(x, groups, dst); }
+
+    template <int NR, int NT>
+    static void block(const uint8_t* w, size_t stride, const float* sc, int groups, const float* const* x, float* const* out) {
+#if EDAMA_AVX2
+        // vpermilps reads the low 2 bits of each lane, so a scaled {-1, 0, +1} table replaces expand, convert and multiply.
+        const __m256 table = _mm256_setr_ps(-1.0f, 0.0f, 1.0f, 0.0f, -1.0f, 0.0f, 1.0f, 0.0f);
+        __m256 lo_acc[NR][NT];
+        __m256 hi_acc[NR][NT];
+        for (int r = 0; r < NR; ++r) {
+            for (int t = 0; t < NT; ++t) {
+                lo_acc[r][t] = hi_acc[r][t] = _mm256_setzero_ps();
+            }
+        }
+        for (int g = 0; g < groups; ++g) {
+            for (int r = 0; r < NR; ++r) {
+                const __m256 scaled = _mm256_mul_ps(table, _mm256_set1_ps(sc[r * kMaxGroups + g]));
+                __m256i lo = widen_u8(w + r * stride + g * 16);
+                __m256i hi = widen_u8(w + r * stride + g * 16 + 8);
+                for (int c = 0; c < 4; ++c) {
+                    const __m256 w_lo = _mm256_permutevar_ps(scaled, lo);
+                    const __m256 w_hi = _mm256_permutevar_ps(scaled, hi);
+                    for (int t = 0; t < NT; ++t) {
+                        const float* v = x[t] + g * kGroup + c * 16;
+                        lo_acc[r][t] = _mm256_fmadd_ps(w_lo, _mm256_loadu_ps(v), lo_acc[r][t]);
+                        hi_acc[r][t] = _mm256_fmadd_ps(w_hi, _mm256_loadu_ps(v + 8), hi_acc[r][t]);
+                    }
+                    lo = _mm256_srli_epi32(lo, 2);
+                    hi = _mm256_srli_epi32(hi, 2);
+                }
+            }
+        }
+        for (int r = 0; r < NR; ++r) {
+            for (int t = 0; t < NT; ++t) {
+                out[t][r] = hsum(_mm256_add_ps(lo_acc[r][t], hi_acc[r][t]));
+            }
+        }
+#else
+        for (int r = 0; r < NR; ++r) {
+            for (int t = 0; t < NT; ++t) {
+                float acc = 0.0f;
+                for (int g = 0; g < groups; ++g) {
+                    const uint8_t* codes = w + r * stride + g * 16;
+                    const float* v = x[t] + g * kGroup;
+                    float sum = 0.0f;
+                    for (int c = 0; c < 4; ++c) {
+                        for (int i = 0; i < 16; ++i) {
+                            sum += static_cast<float>(((codes[i] >> (2 * c)) & 3) - 1) * v[c * 16 + i];
+                        }
+                    }
+                    acc += sum * sc[r * kMaxGroups + g];
+                }
+                out[t][r] = acc;
+            }
+        }
+#endif
+    }
 };
 
-int32_t effective_threads(int32_t req) {
-    if (req > 0) return req;
-    int32_t max_t = global_pool().num_workers();
-    return std::clamp(max_t / 2, 1, 8);
+struct Int4F32 {
+    using Elem = float;
+    static constexpr int kRowBytesPerGroup = 32;
+    static constexpr bool kHasBias = true;
+
+    static void load_scales(const uint16_t* src, int n, float* dst) { load_bf16_scales(src, n, dst); }
+
+    static void pack(const float* x, int groups, float* dst, float* bias, float*) {
+        pack_planes<2>(x, groups, dst);
+        for (int g = 0; g < groups; ++g) {
+            float sum = 0.0f;
+            for (int i = 0; i < kGroup; ++i) {
+                sum += x[g * kGroup + i];
+            }
+            bias[g] = -8.0f * sum;
+        }
+    }
+
+    template <int NR, int NT>
+    static void block(const uint8_t* w, size_t stride, const float* sc, int groups, const float* const* x, float* const* out) {
+#if EDAMA_AVX2
+        const __m256i low = _mm256_set1_epi32(15);
+        __m256 acc[NR][NT];
+        for (int r = 0; r < NR; ++r) {
+            for (int t = 0; t < NT; ++t) {
+                acc[r][t] = _mm256_setzero_ps();
+            }
+        }
+        for (int g = 0; g < groups; ++g) {
+            for (int r = 0; r < NR; ++r) {
+                __m256 sum[NT];
+                for (int h = 0; h < 4; ++h) {
+                    const __m256i codes = widen_u8(w + r * stride + g * 32 + h * 8);
+                    const __m256 even = _mm256_cvtepi32_ps(_mm256_and_si256(codes, low));
+                    const __m256 odd = _mm256_cvtepi32_ps(_mm256_srli_epi32(codes, 4));
+                    for (int t = 0; t < NT; ++t) {
+                        const float* v = x[t] + g * kGroup + h * 8;
+                        const __m256 a = _mm256_loadu_ps(v);
+                        sum[t] = h == 0 ? _mm256_mul_ps(even, a) : _mm256_fmadd_ps(even, a, sum[t]);
+                        sum[t] = _mm256_fmadd_ps(odd, _mm256_loadu_ps(v + 32), sum[t]);
+                    }
+                }
+                const __m256 scale = _mm256_set1_ps(sc[r * kMaxGroups + g]);
+                for (int t = 0; t < NT; ++t) {
+                    acc[r][t] = _mm256_fmadd_ps(sum[t], scale, acc[r][t]);
+                }
+            }
+        }
+        for (int r = 0; r < NR; ++r) {
+            for (int t = 0; t < NT; ++t) {
+                out[t][r] = hsum(acc[r][t]);
+            }
+        }
+#else
+        for (int r = 0; r < NR; ++r) {
+            for (int t = 0; t < NT; ++t) {
+                float acc = 0.0f;
+                for (int g = 0; g < groups; ++g) {
+                    const uint8_t* codes = w + r * stride + g * 32;
+                    const float* v = x[t] + g * kGroup;
+                    float sum = 0.0f;
+                    for (int i = 0; i < 32; ++i) {
+                        sum += static_cast<float>(codes[i] & 15) * v[i] + static_cast<float>(codes[i] >> 4) * v[32 + i];
+                    }
+                    acc += sum * sc[r * kMaxGroups + g];
+                }
+                out[t][r] = acc;
+            }
+        }
+#endif
+    }
+};
+
+// W4A8 defines activations as per-token dynamic INT8, so the group sums are exact integer dot products.
+struct Int4A8 {
+    using Elem = int8_t;
+    static constexpr int kRowBytesPerGroup = 32;
+    static constexpr bool kHasBias = true;
+
+    static void load_scales(const uint16_t* src, int n, float* dst) { load_bf16_scales(src, n, dst); }
+
+    static void pack(const float* x, int groups, int8_t* dst, float* bias, float* gain) {
+        const int n = groups * kGroup;
+        float peak = 0.0f;
+        for (int i = 0; i < n; ++i) {
+            peak = std::max(peak, std::fabs(x[i]));
+        }
+        const float step = std::max(peak / 127.0f, 1e-12f);
+        const float inverse = 1.0f / step;
+        *gain = step;
+        for (int g = 0; g < groups; ++g, x += kGroup, dst += kGroup) {
+            int sum = 0;
+            for (int i = 0; i < 32; ++i) {
+                const int even = static_cast<int>(std::nearbyint(std::clamp(x[2 * i] * inverse, -127.0f, 127.0f)));
+                const int odd = static_cast<int>(std::nearbyint(std::clamp(x[2 * i + 1] * inverse, -127.0f, 127.0f)));
+                dst[i] = static_cast<int8_t>(even);
+                dst[32 + i] = static_cast<int8_t>(odd);
+                sum += even + odd;
+            }
+            bias[g] = -8.0f * static_cast<float>(sum);
+        }
+    }
+
+    template <int NR, int NT>
+    static void block(const uint8_t* w, size_t stride, const float* sc, int groups, const int8_t* const* x, float* const* out) {
+#if EDAMA_AVX2
+        const __m256i low = _mm256_set1_epi8(15);
+        const __m256i ones = _mm256_set1_epi16(1);
+        __m256 acc[NR][NT];
+        for (int r = 0; r < NR; ++r) {
+            for (int t = 0; t < NT; ++t) {
+                acc[r][t] = _mm256_setzero_ps();
+            }
+        }
+        for (int g = 0; g < groups; ++g) {
+            for (int r = 0; r < NR; ++r) {
+                const __m256i codes = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + r * stride + g * 32));
+                const __m256i even = _mm256_and_si256(codes, low);
+                const __m256i odd = _mm256_and_si256(_mm256_srli_epi16(codes, 4), low);
+                const __m256 scale = _mm256_set1_ps(sc[r * kMaxGroups + g]);
+                for (int t = 0; t < NT; ++t) {
+                    const __m256i* v = reinterpret_cast<const __m256i*>(x[t] + g * kGroup);
+                    // |pair sum| <= 2 * 2 * 15 * 127, far from the 16-bit limit.
+                    const __m256i pairs = _mm256_add_epi16(
+                        _mm256_maddubs_epi16(even, _mm256_loadu_si256(v)),
+                        _mm256_maddubs_epi16(odd, _mm256_loadu_si256(v + 1)));
+                    acc[r][t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(pairs, ones)), scale, acc[r][t]);
+                }
+            }
+        }
+        for (int r = 0; r < NR; ++r) {
+            for (int t = 0; t < NT; ++t) {
+                out[t][r] = hsum(acc[r][t]);
+            }
+        }
+#else
+        for (int r = 0; r < NR; ++r) {
+            for (int t = 0; t < NT; ++t) {
+                float acc = 0.0f;
+                for (int g = 0; g < groups; ++g) {
+                    const uint8_t* codes = w + r * stride + g * 32;
+                    const int8_t* v = x[t] + g * kGroup;
+                    int sum = 0;
+                    for (int i = 0; i < 32; ++i) {
+                        sum += (codes[i] & 15) * v[i] + (codes[i] >> 4) * v[32 + i];
+                    }
+                    acc += static_cast<float>(sum) * sc[r * kMaxGroups + g];
+                }
+                out[t][r] = acc;
+            }
+        }
+#endif
+    }
+};
+
+struct Matrices {
+    const uint8_t* codes;
+    const uint16_t* scales;
+};
+
+// Multiplies kTileRows weight rows with `tokens` activation vectors; out[t][r] receives row r of token t.
+template <class Format>
+void multiply_tile(
+    const uint8_t* w, const uint16_t* scales, int groups,
+    const typename Format::Elem* const* x, const float* const* bias, const float* gain, int tokens, float* const* out
+) {
+    alignas(64) float sc[kTileRows * kMaxGroups];
+    for (int r = 0; r < kTileRows; ++r) {
+        Format::load_scales(scales + static_cast<size_t>(r) * groups, groups, sc + r * kMaxGroups);
+    }
+    const size_t stride = static_cast<size_t>(groups) * Format::kRowBytesPerGroup;
+    const auto sweep = [&](auto rows, auto width, int t) {
+        constexpr int NR = decltype(rows)::value;
+        constexpr int NT = decltype(width)::value;
+        float* dst[NT];
+        for (int r = 0; r < kTileRows; r += NR) {
+            for (int i = 0; i < NT; ++i) {
+                dst[i] = out[t + i] + r;
+            }
+            Format::template block<NR, NT>(w + r * stride, stride, sc + r * kMaxGroups, groups, x + t, dst);
+        }
+    };
+    using std::integral_constant;
+    int t = 0;
+    for (; t + 4 <= tokens; t += 4) {
+        sweep(integral_constant<int, 1>{}, integral_constant<int, 4>{}, t);
+    }
+    for (; t + 2 <= tokens; t += 2) {
+        sweep(integral_constant<int, 2>{}, integral_constant<int, 2>{}, t);
+    }
+    for (; t < tokens; ++t) {
+        sweep(integral_constant<int, 4>{}, integral_constant<int, 1>{}, t);
+    }
+    if (Format::kHasBias) {
+        for (int i = 0; i < tokens; ++i) {
+            for (int r = 0; r < kTileRows; ++r) {
+                out[i][r] = (out[i][r] + dot(sc + r * kMaxGroups, bias[i], groups)) * (gain != nullptr ? gain[i] : 1.0f);
+            }
+        }
+    }
+}
+
+void activate(float* v, int n, bool relu2) {
+    if (relu2) {
+        for (int i = 0; i < n; ++i) {
+            const float u = std::max(v[i], 0.0f);
+            v[i] = u * u;
+        }
+    } else {
+        for (int i = 0; i < n; ++i) {
+            v[i] = v[i] / (1.0f + std::exp(-v[i]));
+        }
+    }
+}
+
+struct Route {
+    int expert;
+    int token;
+    float weight;
+};
+
+struct Run {
+    int expert;
+    int first;
+    int count;
+};
+
+template <class Format>
+void moe_forward(
+    const float* x, const int32_t* top_k_idx, const float* top_k_w, Matrices up, Matrices down, float* out,
+    int T, int K, int M, int E, int top_k, bool relu2, int requested_threads
+) {
+    using Elem = typename Format::Elem;
+    std::memset(out, 0, static_cast<size_t>(T) * K * sizeof(float));
+    const int gk = K / kGroup;
+    const int gm = M / kGroup;
+    const size_t slots = static_cast<size_t>(T) * top_k;
+
+    Scratch& scratch = thread_scratch();
+    scratch.reserve(
+        Scratch::bytes_for<Route>(slots) + Scratch::bytes_for<Run>(slots) +
+        Scratch::bytes_for<Elem>(static_cast<size_t>(T) * K) + Scratch::bytes_for<float>(static_cast<size_t>(T) * (gk + 1)) +
+        Scratch::bytes_for<float>(slots * M) + Scratch::bytes_for<Elem>(slots * M) + Scratch::bytes_for<float>(slots * (gm + 1)) +
+        Scratch::bytes_for<float>(slots * K) + 2 * 64);
+
+    Route* routes = scratch.take<Route>(slots);
+    int S = 0;
+    for (int t = 0; t < T; ++t) {
+        for (int k = 0; k < top_k; ++k) {
+            const int e = top_k_idx[t * top_k + k];
+            if (e >= 0 && e < E) {
+                routes[S++] = Route{e, t, top_k_w[t * top_k + k]};
+            }
+        }
+    }
+    if (S == 0) {
+        return;
+    }
+    std::stable_sort(routes, routes + S, [](const Route& a, const Route& b) { return a.expert < b.expert; });
+    Run* runs = scratch.take<Run>(slots);
+    int n_runs = 0;
+    for (int s = 0; s < S; ++s) {
+        if (s == 0 || routes[s].expert != routes[s - 1].expert) {
+            runs[n_runs++] = Run{routes[s].expert, s, 0};
+        }
+        ++runs[n_runs - 1].count;
+    }
+
+    const int threads = pick_threads(requested_threads, T);
+    const Packed<Elem> px{scratch.take<Elem>(static_cast<size_t>(T) * K), scratch.take<float>(static_cast<size_t>(T) * gk),
+                          scratch.take<float>(static_cast<size_t>(T))};
+    float* hidden = scratch.take<float>(static_cast<size_t>(S) * M);
+    const Packed<Elem> ph{scratch.take<Elem>(static_cast<size_t>(S) * M), scratch.take<float>(static_cast<size_t>(S) * gm),
+                          scratch.take<float>(static_cast<size_t>(S))};
+    float* y = scratch.take<float>(static_cast<size_t>(S) * K);
+
+    const auto pack_rows = [&](const float* src, int width, int groups, const Packed<Elem>& dst, int rows) {
+        parallel_chunks(rows >= 16 ? threads : 1, rows, [&](int begin, int end) {
+            for (int i = begin; i < end; ++i) {
+                Format::pack(src + static_cast<size_t>(i) * width, groups, dst.data + static_cast<size_t>(i) * width,
+                             dst.bias + static_cast<size_t>(i) * groups, dst.gain + i);
+            }
+        });
+    };
+    constexpr int kTokenChunk = 16;
+    const auto multiply = [&](Matrices m, int rows, int groups, const Packed<Elem>& in, bool by_token, float* dst, bool act) {
+        const int tiles = rows / kTileRows;
+        parallel_tiles(threads, static_cast<int64_t>(n_runs) * tiles, [&](int64_t i) {
+            const Run& run = runs[i / tiles];
+            const size_t row = static_cast<size_t>(i % tiles) * kTileRows;
+            const size_t base = (static_cast<size_t>(run.expert) * rows + row) * groups;
+            for (int done = 0; done < run.count; done += kTokenChunk) {
+                const int n = std::min(kTokenChunk, run.count - done);
+                const Elem* vec[kTokenChunk];
+                const float* bias[kTokenChunk];
+                float gain[kTokenChunk];
+                float* to[kTokenChunk];
+                for (int j = 0; j < n; ++j) {
+                    const size_t s = static_cast<size_t>(run.first) + done + j;
+                    const size_t src = by_token ? static_cast<size_t>(routes[s].token) : s;
+                    vec[j] = in.at(src, groups);
+                    bias[j] = in.bias_at(src, groups);
+                    gain[j] = in.gain[src];
+                    to[j] = dst + s * rows + row;
+                }
+                multiply_tile<Format>(m.codes + base * Format::kRowBytesPerGroup, m.scales + base, groups, vec, bias,
+                                      std::is_same<Elem, int8_t>::value ? gain : nullptr, n, to);
+                if (act) {
+                    for (int j = 0; j < n; ++j) {
+                        activate(to[j], kTileRows, relu2);
+                    }
+                }
+            }
+        });
+    };
+
+    pack_rows(x, K, gk, px, T);
+    multiply(up, M, gk, px, true, hidden, true);
+    pack_rows(hidden, M, gm, ph, S);
+    multiply(down, K, gm, ph, false, y, false);
+
+    parallel_chunks(S >= 64 ? threads : 1, gk, [&](int begin, int end) {
+        for (int s = 0; s < S; ++s) {
+            const float weight = routes[s].weight;
+            const float* src = y + static_cast<size_t>(s) * K;
+            float* dst = out + static_cast<size_t>(routes[s].token) * K;
+            for (int k = begin * kGroup; k < end * kGroup; ++k) {
+                dst[k] += src[k] * weight;
+            }
+        }
+    });
+}
+
+// Keeps the top_k experts by score + bias, weighted by their plain score.
+void select_experts(const float* scores, const float* bias, int E, int top_k, bool normalize, float scale, int32_t* idx, float* w) {
+    float best[kMaxTopK];
+    std::fill_n(best, top_k, -INFINITY);
+    std::fill_n(idx, top_k, 0);
+    std::fill_n(w, top_k, 0.0f);
+    for (int e = 0; e < E; ++e) {
+        const float choice = scores[e] + bias[e];
+        if (!(choice > best[top_k - 1])) {
+            continue;
+        }
+        int k = top_k - 1;
+        for (; k > 0 && choice > best[k - 1]; --k) {
+            best[k] = best[k - 1];
+            idx[k] = idx[k - 1];
+            w[k] = w[k - 1];
+        }
+        best[k] = choice;
+        idx[k] = e;
+        w[k] = scores[e];
+    }
+    float total = normalize ? 1e-20f : 1.0f;
+    for (int k = 0; normalize && k < top_k; ++k) {
+        total += w[k];
+    }
+    for (int k = 0; k < top_k; ++k) {
+        w[k] = w[k] / total * scale;
+    }
+}
+
+bool supported(int T, int K, int M, int E, int top_k) {
+    return T > 0 && E > 0 && top_k > 0 && K > 0 && M > 0 && K % kGroup == 0 && M % kGroup == 0 &&
+           K / kGroup <= kMaxGroups && M / kGroup <= kMaxGroups;
 }
 
 }  // namespace
 
 extern "C" {
 
+// Bit 0: worker pool, bit 1: AVX2+FMA, bit 2: Rust build.
 EDAMA_API int32_t edama_cpu_moe_backend_info(void) {
-    int32_t flags = 1;
-#if EDAMA_HAS_AVX2_FMA
-    flags |= 2;
-#endif
-    return flags;
+    return 1 | (EDAMA_AVX2 ? 2 : 0);
+}
+
+// The model's router for a single expert group: scores are sigmoid(gate * x).
+EDAMA_API void edama_cpu_moe_route_f32(
+    const float* x, const float* gate, const float* bias, int32_t T, int32_t K, int32_t E, int32_t top_k,
+    int32_t normalize, float scale, int32_t* out_idx, float* out_w, int32_t num_threads
+) {
+    if (T <= 0 || K <= 0 || top_k <= 0 || top_k > kMaxTopK || E < top_k) {
+        return;
+    }
+    Scratch& scratch = thread_scratch();
+    scratch.reserve(Scratch::bytes_for<float>(static_cast<size_t>(T) * E));
+    float* scores = scratch.take<float>(static_cast<size_t>(T) * E);
+    parallel_chunks(pick_threads(num_threads, T), T * E, [&](int begin, int end) {
+        for (int i = begin; i < end; ++i) {
+            const float logit = dot(x + static_cast<size_t>(i / E) * K, gate + static_cast<size_t>(i % E) * K, K);
+            scores[i] = 1.0f / (1.0f + std::exp(-logit));
+        }
+    });
+    for (int t = 0; t < T; ++t) {
+        const size_t at = static_cast<size_t>(t) * top_k;
+        select_experts(scores + static_cast<size_t>(t) * E, bias, E, top_k, normalize != 0, scale, out_idx + at, out_w + at);
+    }
 }
 
 EDAMA_API void edama_cpu_moe_ternary_f32(
-    const float* x,
-    const int32_t* top_k_idx,
-    const float* top_k_w,
-    const uint8_t* up_q2,
-    const uint16_t* up_scales_fp16,
-    const uint8_t* down_q2,
-    const uint16_t* down_scales_fp16,
-    float* out,
-    int32_t T,
-    int32_t K,
-    int32_t M,
-    int32_t E,
-    int32_t top_k,
-    int32_t is_relu2,
-    int32_t num_threads
+    const float* x, const int32_t* top_k_idx, const float* top_k_w,
+    const uint8_t* up_q2, const uint16_t* up_scales_fp16, const uint8_t* down_q2, const uint16_t* down_scales_fp16,
+    float* out, int32_t T, int32_t K, int32_t M, int32_t E, int32_t top_k, int32_t is_relu2, int32_t num_threads
 ) {
-    init_fp16_table();
-    std::memset(out, 0, static_cast<size_t>(T) * static_cast<size_t>(K) * sizeof(float));
-    if (T <= 0 || K <= 0 || M <= 0 || E <= 0 || top_k <= 0) return;
-
-    std::vector<ActivePair> pairs;
-    pairs.reserve(static_cast<size_t>(T) * static_cast<size_t>(top_k));
-    for (int32_t t = 0; t < T; ++t) {
-        for (int32_t slot = 0; slot < top_k; ++slot) {
-            int32_t e = top_k_idx[t * top_k + slot];
-            if (e >= 0 && e < E) {
-                pairs.push_back(ActivePair{t, e, top_k_w[t * top_k + slot]});
-            }
-        }
-    }
-    if (pairs.empty()) return;
-    std::sort(pairs.begin(), pairs.end(), [](const ActivePair& a, const ActivePair& b) {
-        return a.exp < b.exp;
-    });
-
-    const int32_t S = static_cast<int32_t>(pairs.size());
-    const int32_t g_k = K >> 6;
-    const int32_t g_m = M >> 6;
-    const int32_t nb_k = K >> 2;
-    const int32_t nb_m = M >> 2;
-    const int32_t n_thr = effective_threads(num_threads);
-
-    std::vector<float> xv0(static_cast<size_t>(T) * nb_k);
-    std::vector<float> xv1(static_cast<size_t>(T) * nb_k);
-    std::vector<float> xv2(static_cast<size_t>(T) * nb_k);
-    std::vector<float> xv3(static_cast<size_t>(T) * nb_k);
-    for (int32_t t = 0; t < T; ++t) {
-        deinterleave4(
-            x + static_cast<size_t>(t) * K,
-            K,
-            xv0.data() + static_cast<size_t>(t) * nb_k,
-            xv1.data() + static_cast<size_t>(t) * nb_k,
-            xv2.data() + static_cast<size_t>(t) * nb_k,
-            xv3.data() + static_cast<size_t>(t) * nb_k
-        );
-    }
-
-    std::vector<float> hidden(static_cast<size_t>(S) * M);
-    const int64_t up_total = static_cast<int64_t>(S) * static_cast<int64_t>(M);
-    global_pool().parallel_for(n_thr, [&](int32_t wid, int32_t total_w) {
-        int64_t chunk = (up_total + total_w - 1) / total_w;
-        int64_t start = static_cast<int64_t>(wid) * chunk;
-        int64_t end = std::min(start + chunk, up_total);
-        for (int64_t idx = start; idx < end; ++idx) {
-            int32_t s = static_cast<int32_t>(idx / M);
-            int32_t row = static_cast<int32_t>(idx % M);
-            const ActivePair ap = pairs[s];
-            const size_t row_off = (static_cast<size_t>(ap.exp) * M + row) * nb_k;
-            const size_t sc_off = (static_cast<size_t>(ap.exp) * M + row) * g_k;
-            const float* v0 = xv0.data() + static_cast<size_t>(ap.tok) * nb_k;
-            const float* v1 = xv1.data() + static_cast<size_t>(ap.tok) * nb_k;
-            const float* v2 = xv2.data() + static_cast<size_t>(ap.tok) * nb_k;
-            const float* v3 = xv3.data() + static_cast<size_t>(ap.tok) * nb_k;
-#if EDAMA_HAS_AVX2_FMA
-            float u = dot_q2_group64_row_avx2(up_q2 + row_off, up_scales_fp16 + sc_off, g_k, v0, v1, v2, v3);
-#else
-            float u = dot_q2_group64_row_scalar(up_q2 + row_off, up_scales_fp16 + sc_off, g_k, v0, v1, v2, v3);
-#endif
-            hidden[idx] = apply_act(u, is_relu2);
-        }
-    });
-
-    std::vector<float> hv0(static_cast<size_t>(S) * nb_m);
-    std::vector<float> hv1(static_cast<size_t>(S) * nb_m);
-    std::vector<float> hv2(static_cast<size_t>(S) * nb_m);
-    std::vector<float> hv3(static_cast<size_t>(S) * nb_m);
-    for (int32_t s = 0; s < S; ++s) {
-        deinterleave4(
-            hidden.data() + static_cast<size_t>(s) * M,
-            M,
-            hv0.data() + static_cast<size_t>(s) * nb_m,
-            hv1.data() + static_cast<size_t>(s) * nb_m,
-            hv2.data() + static_cast<size_t>(s) * nb_m,
-            hv3.data() + static_cast<size_t>(s) * nb_m
-        );
-    }
-
-    std::vector<float> y_buf(static_cast<size_t>(S) * K);
-    const int64_t down_total = static_cast<int64_t>(S) * static_cast<int64_t>(K);
-    global_pool().parallel_for(n_thr, [&](int32_t wid, int32_t total_w) {
-        int64_t chunk = (down_total + total_w - 1) / total_w;
-        int64_t start = static_cast<int64_t>(wid) * chunk;
-        int64_t end = std::min(start + chunk, down_total);
-        for (int64_t idx = start; idx < end; ++idx) {
-            int32_t s = static_cast<int32_t>(idx / K);
-            int32_t row = static_cast<int32_t>(idx % K);
-            const ActivePair ap = pairs[s];
-            const size_t row_off = (static_cast<size_t>(ap.exp) * K + row) * nb_m;
-            const size_t sc_off = (static_cast<size_t>(ap.exp) * K + row) * g_m;
-            const float* v0 = hv0.data() + static_cast<size_t>(s) * nb_m;
-            const float* v1 = hv1.data() + static_cast<size_t>(s) * nb_m;
-            const float* v2 = hv2.data() + static_cast<size_t>(s) * nb_m;
-            const float* v3 = hv3.data() + static_cast<size_t>(s) * nb_m;
-#if EDAMA_HAS_AVX2_FMA
-            y_buf[idx] = dot_q2_group64_row_avx2(down_q2 + row_off, down_scales_fp16 + sc_off, g_m, v0, v1, v2, v3);
-#else
-            y_buf[idx] = dot_q2_group64_row_scalar(down_q2 + row_off, down_scales_fp16 + sc_off, g_m, v0, v1, v2, v3);
-#endif
-        }
-    });
-
-    for (int32_t s = 0; s < S; ++s) {
-        const ActivePair ap = pairs[s];
-        const float* src = y_buf.data() + static_cast<size_t>(s) * K;
-        float* dst = out + static_cast<size_t>(ap.tok) * K;
-        const float w = ap.w;
-        for (int32_t k = 0; k < K; ++k) {
-            dst[k] += src[k] * w;
-        }
+    if (supported(T, K, M, E, top_k)) {
+        moe_forward<TernaryF32>(x, top_k_idx, top_k_w, {up_q2, up_scales_fp16}, {down_q2, down_scales_fp16}, out,
+                                T, K, M, E, top_k, is_relu2 != 0, num_threads);
     }
 }
 
 EDAMA_API void edama_cpu_moe_int4_f32(
-    const float* x,
-    const int32_t* top_k_idx,
-    const float* top_k_w,
-    const uint8_t* up_packed,
-    const uint16_t* up_scales_bf16,
-    const uint8_t* down_packed,
-    const uint16_t* down_scales_bf16,
-    float* out,
-    int32_t T,
-    int32_t K,
-    int32_t M,
-    int32_t E,
-    int32_t top_k,
-    int32_t is_relu2,
-    int32_t is_w4a8,
+    const float* x, const int32_t* top_k_idx, const float* top_k_w,
+    const uint8_t* up_packed, const uint16_t* up_scales_bf16, const uint8_t* down_packed, const uint16_t* down_scales_bf16,
+    float* out, int32_t T, int32_t K, int32_t M, int32_t E, int32_t top_k, int32_t is_relu2, int32_t is_w4a8,
     int32_t num_threads
 ) {
-    std::memset(out, 0, static_cast<size_t>(T) * static_cast<size_t>(K) * sizeof(float));
-    if (T <= 0 || K <= 0 || M <= 0 || E <= 0 || top_k <= 0) return;
-
-    std::vector<ActivePair> pairs;
-    pairs.reserve(static_cast<size_t>(T) * static_cast<size_t>(top_k));
-    for (int32_t t = 0; t < T; ++t) {
-        for (int32_t slot = 0; slot < top_k; ++slot) {
-            int32_t e = top_k_idx[t * top_k + slot];
-            if (e >= 0 && e < E) {
-                pairs.push_back(ActivePair{t, e, top_k_w[t * top_k + slot]});
-            }
-        }
-    }
-    if (pairs.empty()) return;
-    std::sort(pairs.begin(), pairs.end(), [](const ActivePair& a, const ActivePair& b) {
-        return a.exp < b.exp;
-    });
-
-    const int32_t S = static_cast<int32_t>(pairs.size());
-    const int32_t g_k = K >> 6;
-    const int32_t g_m = M >> 6;
-    const int32_t nb_k = K >> 1;
-    const int32_t nb_m = M >> 1;
-    const int32_t n_thr = effective_threads(num_threads);
-
-    std::vector<float> tmp_row;
-    if (is_w4a8) {
-        tmp_row.resize(static_cast<size_t>(std::max(K, M)));
-    }
-
-    std::vector<float> xv0(static_cast<size_t>(T) * nb_k);
-    std::vector<float> xv1(static_cast<size_t>(T) * nb_k);
-    for (int32_t t = 0; t < T; ++t) {
-        const float* row_in = x + static_cast<size_t>(t) * K;
-        if (is_w4a8) {
-            quantize_a8_row(row_in, tmp_row.data(), K);
-            row_in = tmp_row.data();
-        }
-        deinterleave2(
-            row_in,
-            K,
-            xv0.data() + static_cast<size_t>(t) * nb_k,
-            xv1.data() + static_cast<size_t>(t) * nb_k
-        );
-    }
-
-    std::vector<float> hidden(static_cast<size_t>(S) * M);
-    const int64_t up_total = static_cast<int64_t>(S) * static_cast<int64_t>(M);
-    global_pool().parallel_for(n_thr, [&](int32_t wid, int32_t total_w) {
-        int64_t chunk = (up_total + total_w - 1) / total_w;
-        int64_t start = static_cast<int64_t>(wid) * chunk;
-        int64_t end = std::min(start + chunk, up_total);
-        for (int64_t idx = start; idx < end; ++idx) {
-            int32_t s = static_cast<int32_t>(idx / M);
-            int32_t row = static_cast<int32_t>(idx % M);
-            const ActivePair ap = pairs[s];
-            const size_t row_off = (static_cast<size_t>(ap.exp) * M + row) * nb_k;
-            const size_t sc_off = (static_cast<size_t>(ap.exp) * M + row) * g_k;
-            const float* v0 = xv0.data() + static_cast<size_t>(ap.tok) * nb_k;
-            const float* v1 = xv1.data() + static_cast<size_t>(ap.tok) * nb_k;
-#if EDAMA_HAS_AVX2_FMA
-            float u = dot_int4_group64_row_avx2(up_packed + row_off, up_scales_bf16 + sc_off, g_k, v0, v1);
-#else
-            float u = dot_int4_group64_row_scalar(up_packed + row_off, up_scales_bf16 + sc_off, g_k, v0, v1);
-#endif
-            hidden[idx] = apply_act(u, is_relu2);
-        }
-    });
-
-    std::vector<float> hv0(static_cast<size_t>(S) * nb_m);
-    std::vector<float> hv1(static_cast<size_t>(S) * nb_m);
-    for (int32_t s = 0; s < S; ++s) {
-        const float* row_in = hidden.data() + static_cast<size_t>(s) * M;
-        if (is_w4a8) {
-            quantize_a8_row(row_in, tmp_row.data(), M);
-            row_in = tmp_row.data();
-        }
-        deinterleave2(
-            row_in,
-            M,
-            hv0.data() + static_cast<size_t>(s) * nb_m,
-            hv1.data() + static_cast<size_t>(s) * nb_m
-        );
-    }
-
-    std::vector<float> y_buf(static_cast<size_t>(S) * K);
-    const int64_t down_total = static_cast<int64_t>(S) * static_cast<int64_t>(K);
-    global_pool().parallel_for(n_thr, [&](int32_t wid, int32_t total_w) {
-        int64_t chunk = (down_total + total_w - 1) / total_w;
-        int64_t start = static_cast<int64_t>(wid) * chunk;
-        int64_t end = std::min(start + chunk, down_total);
-        for (int64_t idx = start; idx < end; ++idx) {
-            int32_t s = static_cast<int32_t>(idx / K);
-            int32_t row = static_cast<int32_t>(idx % K);
-            const ActivePair ap = pairs[s];
-            const size_t row_off = (static_cast<size_t>(ap.exp) * K + row) * nb_m;
-            const size_t sc_off = (static_cast<size_t>(ap.exp) * K + row) * g_m;
-            const float* v0 = hv0.data() + static_cast<size_t>(s) * nb_m;
-            const float* v1 = hv1.data() + static_cast<size_t>(s) * nb_m;
-#if EDAMA_HAS_AVX2_FMA
-            y_buf[idx] = dot_int4_group64_row_avx2(down_packed + row_off, down_scales_bf16 + sc_off, g_m, v0, v1);
-#else
-            y_buf[idx] = dot_int4_group64_row_scalar(down_packed + row_off, down_scales_bf16 + sc_off, g_m, v0, v1);
-#endif
-        }
-    });
-
-    for (int32_t s = 0; s < S; ++s) {
-        const ActivePair ap = pairs[s];
-        const float* src = y_buf.data() + static_cast<size_t>(s) * K;
-        float* dst = out + static_cast<size_t>(ap.tok) * K;
-        const float w = ap.w;
-        for (int32_t k = 0; k < K; ++k) {
-            dst[k] += src[k] * w;
-        }
+    if (supported(T, K, M, E, top_k)) {
+        const auto forward = is_w4a8 != 0 ? moe_forward<Int4A8> : moe_forward<Int4F32>;
+        forward(x, top_k_idx, top_k_w, {up_packed, up_scales_bf16}, {down_packed, down_scales_bf16}, out,
+                T, K, M, E, top_k, is_relu2 != 0, num_threads);
     }
 }
 

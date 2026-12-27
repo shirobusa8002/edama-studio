@@ -8,7 +8,6 @@ from typing import Any
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 from huggingface_hub import snapshot_download
 from transformers import AutoConfig
 from transformers.activations import ACT2FN
@@ -23,6 +22,7 @@ from edama_ft.compact_moe import (
     _set_nested_tensor,
     dequantize_int4_per_group,
 )
+from edama_ft.routed_experts import QuantizedExperts, pinned_empty
 
 W4A8_EXPERT_BUF_RE = re.compile(
     r"^model\.layers\.(?P<layer>\d+)\.mixer\.experts\.(?P<buf>up_packed|up_scales|down_packed|down_scales)$"
@@ -191,76 +191,7 @@ def solve_optimal_int4_group64(
     )
 
 
-def _supports_fp8_tc(device: torch.device, n_dim: int, k_dim: int) -> bool:
-    if device.type != "cuda":
-        return False
-    if n_dim % 16 != 0 or k_dim % 16 != 0:
-        return False
-    return torch.cuda.get_device_capability(device) >= (8, 9)
-
-
-def w4a8_linear_forward(
-    x: torch.Tensor,
-    packed: torch.Tensor,
-    scale: torch.Tensor,
-    prefer_fp8_tc: bool = True,
-) -> torch.Tensor:
-    if x.shape[0] == 0:
-        return x.new_empty((0, packed.shape[0]))
-    w_deq = dequantize_int4_per_group(packed, scale, x.device, target_dtype=x.dtype)
-    n_dim, k_dim = w_deq.shape
-    if prefer_fp8_tc and _supports_fp8_tc(x.device, n_dim, k_dim):
-        m_orig = int(x.shape[0])
-        m_pad = max(16, ((m_orig + 15) // 16) * 16)
-        x_pad = x if (m_pad == m_orig and x.is_contiguous()) else F.pad(x, (0, 0, 0, m_pad - m_orig)).contiguous()
-        sa = (x_pad.abs().amax().float() / 448.0).clamp(min=1e-12)
-        sb = (w_deq.abs().amax().float() / 448.0).clamp(min=1e-12)
-        a_fp8 = (x_pad.float() / sa).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
-        w_fp8 = (w_deq.float() / sb).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).contiguous()
-        # cublasLt requires row-major lhs and column-major rhs (achieved by transposing contiguous w_fp8).
-        out_pad = torch._scaled_mm(a_fp8, w_fp8.t(), scale_a=sa, scale_b=sb, out_dtype=x.dtype)
-        return out_pad[:m_orig]
-
-    sx = (x.float().abs().amax(dim=-1, keepdim=True) / 127.0).clamp(min=1e-12)
-    x_q8 = torch.round(x.float() / sx).clamp(-127.0, 127.0)
-    x_a8 = (x_q8 * sx).to(x.dtype)
-    return F.linear(x_a8, w_deq)
-
-
-class _W4A8ExpertMLPFn(torch.autograd.Function):
-    @staticmethod
-    def forward(
-        ctx,
-        current_state: torch.Tensor,
-        up_packed_e: torch.Tensor,
-        up_scale_e: torch.Tensor,
-        down_packed_e: torch.Tensor,
-        down_scale_e: torch.Tensor,
-        act_fn,
-        prefer_fp8_tc: bool,
-    ) -> torch.Tensor:
-        h = act_fn(w4a8_linear_forward(current_state, up_packed_e, up_scale_e, prefer_fp8_tc=prefer_fp8_tc))
-        out = w4a8_linear_forward(h, down_packed_e, down_scale_e, prefer_fp8_tc=prefer_fp8_tc)
-        ctx.save_for_backward(current_state, up_packed_e, up_scale_e, down_packed_e, down_scale_e)
-        ctx.act_fn = act_fn
-        return out
-
-    @staticmethod
-    def backward(ctx, grad_out: torch.Tensor):
-        current_state, up_packed_e, up_scale_e, down_packed_e, down_scale_e = ctx.saved_tensors
-        dev = current_state.device
-        dt = current_state.dtype
-        w_up = dequantize_int4_per_group(up_packed_e, up_scale_e, dev, target_dtype=dt)
-        w_down = dequantize_int4_per_group(down_packed_e, down_scale_e, dev, target_dtype=dt)
-        with torch.enable_grad():
-            x = current_state.detach().requires_grad_(True)
-            y = F.linear(ctx.act_fn(F.linear(x, w_up)), w_down)
-            (grad_x,) = torch.autograd.grad(y, x, grad_out.to(dtype=y.dtype))
-        del w_up, w_down, y
-        return grad_x, None, None, None, None, None, None
-
-
-class W4A8NemotronHExperts(nn.Module):
+class W4A8NemotronHExperts(QuantizedExperts):
     # Buffer names intentionally omit 'up_proj'/'down_proj' so PEFT only adapts shared_experts.
     def __init__(
         self,
@@ -268,7 +199,7 @@ class W4A8NemotronHExperts(nn.Module):
         group_size: int = 64,
         storage_device: torch.device | str = "cpu",
         pin_memory: bool = False,
-        prefer_fp8_tc: bool = True,
+        expert_chunk_size: int = 8,
     ) -> None:
         super().__init__()
         if group_size != 64:
@@ -278,16 +209,16 @@ class W4A8NemotronHExperts(nn.Module):
         self.intermediate_dim = int(config.moe_intermediate_size)
         if self.input_dim % 64 != 0 or self.intermediate_dim % 64 != 0:
             raise ValueError(f"Expert dims ({self.input_dim}, {self.intermediate_dim}) must divide by 64")
+        self._is_relu2 = config.mlp_hidden_act == "relu2"
         self.act_fn = ACT2FN[config.mlp_hidden_act]
         self.group_size = 64
-        self.prefer_fp8_tc = bool(prefer_fp8_tc)
+        self.expert_chunk_size = max(1, int(expert_chunk_size))
 
         dev = torch.device(storage_device)
         use_pin = bool(pin_memory and dev.type == "cpu" and torch.cuda.is_available())
 
         def _alloc(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
-            t = torch.empty(shape, dtype=dtype, device=dev)
-            return t.pin_memory() if use_pin else t
+            return pinned_empty(shape, dtype) if use_pin else torch.empty(shape, dtype=dtype, device=dev)
 
         n_up_groups = self.input_dim // 64
         n_down_groups = self.intermediate_dim // 64
@@ -314,42 +245,15 @@ class W4A8NemotronHExperts(nn.Module):
         self.storage_device_str = str(dev)
         self.is_pinned = use_pin
 
-    def storage_bytes(self) -> int:
-        return sum(
-            t.numel() * t.element_size()
-            for t in (self.up_packed, self.up_scales, self.down_packed, self.down_scales)
-        )
+    dequantize = staticmethod(dequantize_int4_per_group)
 
-    def forward(
-        self,
-        hidden_states: torch.Tensor,
-        top_k_index: torch.Tensor,
-        top_k_weights: torch.Tensor,
-    ) -> torch.Tensor:
-        final_hidden_states = torch.zeros_like(hidden_states)
-        with torch.no_grad():
-            expert_mask = F.one_hot(top_k_index, num_classes=self.num_experts + 1).permute(2, 1, 0)
-            expert_hit = torch.greater(expert_mask.sum(dim=(-1, -2)), 0).nonzero()
+    def matrices(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return self.up_packed, self.up_scales, self.down_packed, self.down_scales
 
-        for hit in expert_hit:
-            e_idx = int(hit[0].item())
-            if e_idx == self.num_experts:
-                continue
-            top_k_pos, token_idx = torch.where(expert_mask[e_idx])
-            current_state = hidden_states[token_idx]
-            expert_out = _W4A8ExpertMLPFn.apply(
-                current_state,
-                self.up_packed[e_idx],
-                self.up_scales[e_idx],
-                self.down_packed[e_idx],
-                self.down_scales[e_idx],
-                self.act_fn,
-                self.prefer_fp8_tc,
-            )
-            weighted = expert_out * top_k_weights[token_idx, top_k_pos, None].to(expert_out.dtype)
-            final_hidden_states.index_add_(0, token_idx, weighted.to(final_hidden_states.dtype))
-
-        return final_hidden_states
+    def quantize_activation(self, x: torch.Tensor) -> torch.Tensor:
+        wide = x.float()
+        step = (wide.abs().amax(dim=-1, keepdim=True) / 127.0).clamp_(min=1e-12)
+        return ((wide / step).round_().clamp_(-127.0, 127.0) * step).to(dtype=x.dtype)
 
 
 def _resolve_model_dir(model_name_or_path: str) -> Path:
@@ -365,7 +269,6 @@ def load_w4a8_edama_model(
     headroom_gib: float = 3.5,
     device_index: int = 0,
     compute_device: str | torch.device | None = None,
-    prefer_fp8_tc: bool = True,
 ):
     if compute_device is not None:
         target_dev = torch.device(compute_device)
@@ -379,7 +282,8 @@ def load_w4a8_edama_model(
 
         enforce_single_gpu0()
         free_gib = torch.cuda.mem_get_info(device_index)[0] / (1024**3)
-        effective_budget_gib = free_gib if vram_budget_gib is None else float(vram_budget_gib)
+        # A budget above the free VRAM would push the last layers into slow shared memory.
+        effective_budget_gib = free_gib if vram_budget_gib is None else min(free_gib, float(vram_budget_gib))
     else:
         effective_budget_gib = 15.0 if vram_budget_gib is None else float(vram_budget_gib)
 
@@ -421,7 +325,6 @@ def load_w4a8_edama_model(
             group_size=64,
             storage_device=target_dev if on_gpu else torch.device("cpu"),
             pin_memory=(not on_gpu and target_dev.type == "cuda"),
-            prefer_fp8_tc=prefer_fp8_tc,
         )
         model.model.layers[layer_idx].mixer.experts = mod
         experts_by_layer[layer_idx] = mod
@@ -464,11 +367,6 @@ def load_w4a8_edama_model(
     for p in model.parameters():
         p.requires_grad_(False)
 
-    act_backend = (
-        "fp8_e4m3fn_scaled_mm"
-        if (prefer_fp8_tc and target_dev.type == "cuda" and torch.cuda.get_device_capability(target_dev) >= (8, 9))
-        else "dynamic_int8_per_token"
-    )
     info: dict[str, Any] = {
         "mode": "w4a8_g64_moe",
         "model_dir": str(model_dir),
@@ -476,7 +374,7 @@ def load_w4a8_edama_model(
         "weight_bits": 4,
         "activation_bits": 8,
         "group_size": 64,
-        "activation_backend": act_backend,
+        "activation_backend": "dynamic_int8_per_token",
         "effective_budget_gib": effective_budget_gib,
         "headroom_gib": eff_headroom_gib,
         "non_expert_gib": non_expert_bytes / (1024**3),
@@ -493,7 +391,7 @@ def load_w4a8_edama_model(
         else ""
     )
     print(
-        f"[w4a8-moe] ready: budget={effective_budget_gib:.2f}GiB act={act_backend} "
+        f"[w4a8-moe] ready: budget={effective_budget_gib:.2f}GiB "
         f"non_expert={info['non_expert_gib']:.2f}GiB "
         f"moe_gpu={info['gpu_moe_layers']}/{info['total_moe_layers']} moe_cpu_pinned={info['cpu_moe_layers']} "
         f"({info['per_moe_layer_gib']:.3f}GiB/layer) kernels={active_kernels or 'reference'}{extra}",
