@@ -274,6 +274,7 @@ def create_studio_server(
                                 engram_cpu_offload=bool(body.get("engram_cpu_offload", True)),
                                 cpu_moe_threads=body.get("cpu_moe_threads"),
                                 cpu_only=bool(body.get("cpu_only", False)),
+                                use_ane=bool(body.get("use_ane", False)),
                             )
                         else:
                             res = manager.switch_adapters(

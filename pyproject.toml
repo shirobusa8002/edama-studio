@@ -23,6 +23,7 @@ dependencies = [
 
 [project.optional-dependencies]
 neon = ["google-genai>=1.0.0"]
+ane = ["coremltools>=9.0,<10; platform_system == 'Darwin' and platform_machine == 'arm64'"]
 dev = ["pytest>=8.0"]
 
 [project.scripts]

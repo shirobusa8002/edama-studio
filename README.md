@@ -163,6 +163,23 @@ edama-studio --preload rp-ternary --open-browser
 - GPU が使えない環境や macOS 13 以前では CPU が選択されます。`--cpu-only` を付けると、画面から後で読み込むモデルも含めて CPU のみで実行します。CPU 実行の速度と必要メモリは環境によって大きく変わります。
 - LoRA 学習には MPS または CUDA が必要です。学習は別プロセスでモデルを読み込むため、推論モデルと同時に置くと共有メモリを多く使います。必要に応じて画面から推論モデルをアンロードしてから学習してください。MPS 利用時は VRAM の空き容量による事前検査は行いません。
 
+##### Apple Neural Engine（実験的）
+
+Apple Silicon の macOS 14.4 以降では、追加の依存パッケージを入れると Core ML による ANE 対応を選べます。
+
+```bash
+python -m pip install -e '.[ane]'
+edama-studio --preload rp-ternary --ane --open-browser
+```
+
+画面から読み込む場合は「エンジン設定・OpenAI API」の「Apple Neural Engine を使用」を選びます。`--cpu-only` との併用はできません。API から読み込む場合は `POST /api/load` に `"use_ane": true` を指定します。
+
+ANE 対応の対象は **MoE の共有 Expert** で、入力が 1 トークンの推論時に限ります。ルーテッド Expert、Mamba、Attention、複数トークンの入力処理は従来の CPU / MPS 経路で実行します。モデル読み込み時に層ごとの Core ML モデルを一時作成・コンパイルするため、追加のディスク容量と待ち時間が必要です。31B 厳密3値化モデルでは、23 層の一時モデルだけで約 0.9 GiB を使用しました。一時ファイルはアンロード時に削除します。モデルや Mac によっては転送やコンパイルのコストが速度向上を上回ります。
+
+各層について Core ML の計算プランで 2 つの投影演算が ANE 優先と判定された場合だけ採用します。Core ML が実際の実行先を決めるため、プランは実機での ANE 使用を保証するものではありません。`/api/status` の `ane` には、プラン上の対象層数、現在互換な層数、Core ML 呼び出し回数、フォールバック回数、エラーを表示します。計算プランを取得できない場合は ANE を有効化しません。
+
+FP16 演算のため、通常の BF16 経路とは生成結果が異なることがあります。学習時や、LoRA などで共有 Expert の投影が変更された層では、変更を無視しないよう元の PyTorch 経路へ戻します。Core ML 実行時にエラーや非有限値が発生した層も元の経路へ戻ります。
+
 #### Windows（PowerShell）
 
 通常の `uv pip install -e .` や `pip install -e .` では CPU 専用版の PyTorch が入ることがあるため、必ず CUDA 版（例 `cu128`）を明示指定してインストールします。

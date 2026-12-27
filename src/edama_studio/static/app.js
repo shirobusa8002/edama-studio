@@ -141,7 +141,7 @@
     $("backend-pill").textContent = st.upstream_openai_url
       ? `llama-server | ${st.upstream_openai_url}`
       : (he.backend
-          ? `${st.compute_device || ""} | ${he.backend} | GPU ${he.gpu_moe_layers || 0} / CPU ${he.cpu_moe_layers || 0}`
+          ? `${st.compute_device || ""} | ${he.backend} | GPU ${he.gpu_moe_layers || 0} / CPU ${he.cpu_moe_layers || 0}${st.ane?.enabled ? ` | ANE候補 ${st.ane.compatible_layers}/${st.ane.planned_ane_layers}層` : ""}`
           : "CPU-MoE 待機中");
 
     const gpu = st.gpu || {};
@@ -765,6 +765,7 @@
             engram_cpu_offload: $("eng-offload-engram").checked,
             cpu_moe_threads: thRaw ? Number(thRaw) : null,
             cpu_only: $("eng-cpu-only").checked,
+            use_ane: $("eng-use-ane").checked,
           }),
         });
         renderStatus(st);

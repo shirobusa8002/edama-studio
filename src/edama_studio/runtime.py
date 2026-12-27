@@ -32,6 +32,7 @@ from edama_studio.compaction import (
     normalize_incoming_messages,
     summarize_turns_with_llm,
 )
+from edama_studio.ane import AneBackend, check_ane_requirements
 from edama_studio.cpu_moe import install_hybrid_cpu_moe_patches, remove_hybrid_cpu_moe_patches
 from edama_studio.fast_decode import invalidate_static_runner
 from edama_studio.kv_cache import HybridPrefixCache, KVCacheConfig
@@ -130,6 +131,7 @@ class RuntimeManager:
         self.jobs: dict[str, TrainingJob] = {}
         self._layer_map: list[dict[str, Any]] = []
         self.cpu_only = cpu_only
+        self.ane_backend: AneBackend | None = None
 
     def _compute_layer_map(self) -> list[dict[str, Any]]:
         if self.model is None:
@@ -202,6 +204,9 @@ class RuntimeManager:
         with self._lock:
             self.abort_event.set()
             self._invalidate_decode_graphs()
+            if self.ane_backend is not None:
+                self.ane_backend.close()
+                self.ane_backend = None
             if self.model is not None:
                 try:
                     detach_looped_lora(self.model)
@@ -246,6 +251,7 @@ class RuntimeManager:
         cpu_moe_threads: int | None = None,
         cpu_only: bool = False,
         max_cpu_batch_tokens: int | None = None,
+        use_ane: bool = False,
     ) -> dict[str, Any]:
         preset = get_preset(model_id_or_path)
         if preset is not None and preset.runtime == "gguf_external":
@@ -254,6 +260,12 @@ class RuntimeManager:
                 "Edama Studio では厳密3値化・W4A8・BF16 プリセットを選択してください。"
             )
         target_ref = preset.hf_repo_id if preset is not None else model_id_or_path
+        if use_ane:
+            if cpu_only or self.cpu_only:
+                raise RuntimeError("ANE cannot be combined with CPU-only mode.")
+            check_ane_requirements()
+            if _compute_device().type != "mps":
+                raise RuntimeError("ANE requires the Apple GPU backend.")
 
         with self._lock:
             self.unload_model()
@@ -310,6 +322,9 @@ class RuntimeManager:
                 num_threads=cpu_moe_threads,
                 max_cpu_batch_tokens=max_cpu_batch_tokens,
             )
+            if use_ane:
+                self.ane_backend = AneBackend()
+                self.ane_backend.install(model)
             if comp_dev.type == "cuda":
                 # Compiles and tunes the GPU kernels now, which would otherwise delay the first reply by seconds.
                 ids = tokenizer("こんばんは。", return_tensors="pt", add_special_tokens=False)["input_ids"].to(comp_dev)
@@ -340,6 +355,9 @@ class RuntimeManager:
                 return self.get_status()
         except BaseException as exc:
             with self._lock:
+                if self.ane_backend is not None:
+                    self.ane_backend.close()
+                    self.ane_backend = None
                 self.state = RuntimeState.ERROR
                 self.last_error = str(exc)
             raise
@@ -831,6 +849,7 @@ class RuntimeManager:
                 "hybrid_engine": {
                     k: v for k, v in self.hybrid_info.items() if k != "layer_residency"
                 },
+                "ane": self.ane_backend.status() if self.ane_backend is not None else {"enabled": False},
                 "gpu": gpu_info,
                 "last_gen_stats": self.last_gen_stats,
                 "compaction": self.compaction_config.to_dict(),
