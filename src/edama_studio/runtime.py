@@ -129,6 +129,8 @@ class RuntimeManager:
         self.prefix_cache = HybridPrefixCache(self.kv_cache_config)
         self.epoch_store = EpochAnchorStore()
         self.upstream_openai_url: str | None = None
+        self.upstream_provider: str | None = None
+        self.upstream_model_id: str | None = None
         self.digest_cache: OrderedDict[str, str] = OrderedDict()
         self.jobs: dict[str, TrainingJob] = {}
         self._layer_map: list[dict[str, Any]] = []
@@ -205,6 +207,10 @@ class RuntimeManager:
     def unload_model(self) -> dict[str, Any]:
         with self._lock:
             self.abort_event.set()
+            if self.upstream_provider == "lmstudio":
+                self.upstream_openai_url = None
+                self.upstream_provider = None
+                self.upstream_model_id = None
             self._invalidate_decode_graphs()
             if self.ane_backend is not None:
                 self.ane_backend.close()
@@ -254,13 +260,12 @@ class RuntimeManager:
         cpu_only: bool = False,
         max_cpu_batch_tokens: int | None = None,
         use_ane: bool = False,
+        lm_studio_model: str | None = None,
     ) -> dict[str, Any]:
         preset = get_preset(model_id_or_path)
-        if preset is not None and preset.runtime == "gguf_external":
-            raise ValueError(
-                f"{preset.hf_repo_id} は GGUF 形式のため llama.cpp / LM Studio 用です。"
-                "Edama Studio では厳密3値化・W4A8・BF16 プリセットを選択してください。"
-            )
+        gguf_ref = model_id_or_path.strip().lower().endswith((".gguf", "-gguf"))
+        if lm_studio_model or gguf_ref or (preset is not None and preset.runtime == "gguf_external"):
+            return self.load_lmstudio_model(preset.hf_repo_id if preset else model_id_or_path, lm_studio_model)
         target_ref = preset.hf_repo_id if preset is not None else model_id_or_path
         if use_ane:
             if cpu_only or self.cpu_only:
@@ -360,6 +365,35 @@ class RuntimeManager:
                 if self.ane_backend is not None:
                     self.ane_backend.close()
                     self.ane_backend = None
+                self.state = RuntimeState.ERROR
+                self.last_error = str(exc)
+            raise
+
+    def load_lmstudio_model(self, model_ref: str, selected: str | None = None) -> dict[str, Any]:
+        from edama_studio import lmstudio
+
+        # Resolve the exact local file and verify the API before dropping an existing model.
+        model = lmstudio.resolve_model(model_ref, selected)
+        base = lmstudio.server_url()
+        listing = lmstudio._request(base, "/api/v1/models")
+        lmstudio.api_selection(listing, model)
+        with self._lock:
+            self.unload_model()
+            self.state = RuntimeState.LOADING
+        try:
+            instance_id = lmstudio.load_model(base, model, listing)
+            with self._lock:
+                self.model_id = model['key']
+                self.last_model_id = model['key']
+                self.model_format = "lmstudio"
+                self.upstream_openai_url = base
+                self.upstream_provider = "lmstudio"
+                self.upstream_model_id = instance_id
+                self.state = RuntimeState.READY
+                self.last_error = None
+                return self.get_status()
+        except Exception as exc:
+            with self._lock:
                 self.state = RuntimeState.ERROR
                 self.last_error = str(exc)
             raise
@@ -735,16 +769,24 @@ class RuntimeManager:
     def set_upstream_openai_url(self, url: str | None) -> str | None:
         with self._lock:
             clean = (url or "").strip().rstrip("/")
+            if clean and not (clean.startswith("http://") or clean.startswith("https://")):
+                raise ValueError(f"Unsupported upstream URL scheme ({clean!r})")
+            if self.upstream_provider == "lmstudio":
+                self.model_id = None
+                self.model_format = None
+                self.state = RuntimeState.UNLOADED
             if not clean:
                 self.upstream_openai_url = None
+                self.upstream_provider = None
+                self.upstream_model_id = None
                 return None
-            if not (clean.startswith("http://") or clean.startswith("https://")):
-                raise ValueError(f"Unsupported upstream URL scheme ({clean!r})")
             for suffix in ("/v1/chat/completions", "/chat/completions", "/v1"):
                 if clean.endswith(suffix):
                     clean = clean[: -len(suffix)].rstrip("/")
                     break
             self.upstream_openai_url = clean
+            self.upstream_provider = "external"
+            self.upstream_model_id = None
             return self.upstream_openai_url
 
     def compact_rp_history_llm(self, raw_msgs: list[dict[str, Any]], keep_recent_turns: int = 6) -> dict[str, Any]:
@@ -856,6 +898,8 @@ class RuntimeManager:
                 "compaction": self.compaction_config.to_dict(),
                 "kv_cache": self.prefix_cache.get_stats(),
                 "upstream_openai_url": self.upstream_openai_url,
+                "upstream_provider": self.upstream_provider,
+                "upstream_model_id": self.upstream_model_id,
                 "layer_map": self._layer_map,
                 "work_dir": str(self.work_dir),
             }

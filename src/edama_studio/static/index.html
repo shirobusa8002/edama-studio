@@ -273,6 +273,16 @@
           </div>
 
           <div class="mt-md">
+            <label class="label" for="lmstudio-model">LM Studio の保存済みモデル</label>
+            <div class="row-gap">
+              <select id="lmstudio-model"><option value="">プリセットまたはモデル ID を使う</option></select>
+              <button id="btn-lmstudio-refresh" class="btn btn-ghost" type="button">一覧を更新</button>
+            </div>
+            <p class="hint">一覧から選んで「モデルを読み込む」を押すと、LM Studio で起動して接続します。GGUF プリセットは同じリポジトリの保存済みモデルを探します。GPU 配分やアダプタは LM Studio 側で設定してください。</p>
+            <p id="lmstudio-status" class="hint" aria-live="polite"></p>
+          </div>
+
+          <div class="mt-md">
             <div class="row-gap">
               <button id="btn-download" class="btn btn-ghost" type="button">モデルをダウンロード</button>
               <button id="btn-download-cancel" class="btn btn-ghost hidden" type="button">ダウンロードを中止</button>

@@ -23,6 +23,7 @@ from edama_studio.compaction import (
 )
 from edama_studio.generation import SamplingParams, ThinkContentSplitter, collect_chat_completion, stream_chat_events
 from edama_studio.presets import list_presets_payload
+from edama_studio.lmstudio import LMStudioError
 from edama_studio.runtime import DEFAULT_HEADROOM_GIB, RuntimeManager, RuntimeState
 
 _PKG_DIR = Path(__file__).resolve().parent
@@ -235,6 +236,15 @@ def create_studio_server(
             if path == "/api/downloads":
                 self._send_json(HTTPStatus.OK, manager.downloads.status())
                 return
+            if path == "/api/lmstudio/models":
+                from edama_studio import lmstudio
+                try:
+                    models = lmstudio.list_models()
+                except lmstudio.LMStudioError as exc:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
+                    return
+                self._send_json(HTTPStatus.OK, {"models": models})
+                return
             if path == "/api/characters":
                 self._send_json(HTTPStatus.OK, {"characters": manager.list_characters()})
                 return
@@ -334,6 +344,7 @@ def create_studio_server(
                                 cpu_moe_threads=body.get("cpu_moe_threads"),
                                 cpu_only=bool(body.get("cpu_only", False)),
                                 use_ane=bool(body.get("use_ane", False)),
+                                lm_studio_model=body.get("lm_studio_model") or None,
                             )
                         else:
                             res = manager.switch_adapters(
@@ -445,6 +456,8 @@ def create_studio_server(
                     self._handle_openai_chat(body)
                     return
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
+            except LMStudioError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             except Exception as exc:
                 self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
@@ -484,7 +497,7 @@ def create_studio_server(
             def _release_gen_lock() -> None:
                 nonlocal lock_held
                 if lock_held:
-                    manager.state = RuntimeState.READY if manager.model is not None else RuntimeState.UNLOADED
+                    manager.state = RuntimeState.READY if manager.model is not None or manager.upstream_provider == "lmstudio" else RuntimeState.UNLOADED
                     lock_held = False
                     manager._gen_lock.release()
 
@@ -501,15 +514,21 @@ def create_studio_server(
             try:
                 payload = _build_upstream_payload(
                     turns,
-                    model_name=manager.model_id or "edama-studio",
+                    model_name=manager.upstream_model_id or manager.model_id or "edama-studio",
                     stream=True,
                     sampling=sampling,
                     enable_thinking=enable_thinking,
                 )
+                if manager.upstream_provider == "lmstudio":
+                    from edama_studio.lmstudio import headers as lm_headers
+                    payload = {k: v for k, v in payload.items() if k in {"model", "messages", "stream", "max_tokens", "temperature", "top_p", "top_k", "repeat_penalty", "presence_penalty", "frequency_penalty", "stop", "seed", "stream_options"}}
+                    headers = {**lm_headers(), "Accept": "text/event-stream"}
+                else:
+                    headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
                 req = urllib.request.Request(
                     f"{upstream_base}/v1/chat/completions",
                     data=_json_bytes(payload),
-                    headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+                    headers=headers,
                     method="POST",
                 )
                 stop_early = False
@@ -644,7 +663,7 @@ def create_studio_server(
             def _release_gen_lock() -> None:
                 nonlocal lock_held
                 if lock_held:
-                    manager.state = RuntimeState.READY if manager.model is not None else RuntimeState.UNLOADED
+                    manager.state = RuntimeState.READY if manager.model is not None or manager.upstream_provider == "lmstudio" else RuntimeState.UNLOADED
                     lock_held = False
                     manager._gen_lock.release()
 
@@ -656,18 +675,21 @@ def create_studio_server(
             try:
                 payload = _build_upstream_payload(
                     turns,
-                    model_name=model_name,
+                    model_name=manager.upstream_model_id or model_name,
                     stream=stream,
                     sampling=sampling,
                     enable_thinking=enable_thinking,
                 )
+                if manager.upstream_provider == "lmstudio":
+                    from edama_studio.lmstudio import headers as lm_headers
+                    payload = {k: v for k, v in payload.items() if k in {"model", "messages", "stream", "max_tokens", "temperature", "top_p", "top_k", "repeat_penalty", "presence_penalty", "frequency_penalty", "stop", "seed", "stream_options"}}
+                    headers = {**lm_headers(), "Accept": "text/event-stream" if stream else "application/json"}
+                else:
+                    headers = {"Content-Type": "application/json", "Accept": "text/event-stream" if stream else "application/json"}
                 req = urllib.request.Request(
                     f"{upstream_base}/v1/chat/completions",
                     data=_json_bytes(payload),
-                    headers={
-                        "Content-Type": "application/json",
-                        "Accept": "text/event-stream" if stream else "application/json",
-                    },
+                    headers=headers,
                     method="POST",
                 )
                 if not stream:

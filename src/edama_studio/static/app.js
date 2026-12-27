@@ -139,13 +139,16 @@
 
     const he = st.hybrid_engine || {};
     $("backend-pill").textContent = st.upstream_openai_url
-      ? `llama-server | ${st.upstream_openai_url}`
+      ? `${st.upstream_provider === "lmstudio" ? "LM Studio" : "llama-server"} | ${st.upstream_openai_url}`
       : (he.backend
           ? `${st.compute_device || ""} | ${he.backend} | GPU ${he.gpu_moe_layers || 0} / CPU ${he.cpu_moe_layers || 0}${st.ane?.enabled ? ` | ANE候補 ${st.ane.compatible_layers}/${st.ane.planned_ane_layers}層` : ""}`
           : "CPU-MoE 待機中");
 
     const gpu = st.gpu || {};
-    if (gpu.available) {
+    if (st.upstream_provider === "lmstudio") {
+      $("vram-text").textContent = "GPU 使用量は LM Studio で確認";
+      $("vram-fill").style.width = "0%";
+    } else if (gpu.available) {
       const used = Number(gpu.reserved_gib || 0);
       const total = Math.max(0.1, Number(gpu.total_gib || 1));
       const pct = Math.min(100, (used / total) * 100);
@@ -261,6 +264,7 @@
       `;
       btn.addEventListener("click", () => {
         $("eng-model-id").value = p.hf_repo_id;
+        $("lmstudio-model").value = "";
         $("download-gguf").classList.add("hidden");
         renderPresets();
       });
@@ -571,6 +575,38 @@
     state.novelTemplates = presetsData.novel_templates || [];
     renderPresets();
 
+    async function refreshLmStudioModels() {
+      const select = $("lmstudio-model");
+      const previous = select.value;
+      $("lmstudio-status").textContent = "LM Studio のモデルを確認しています…";
+      try {
+        const data = await apiJson("/api/lmstudio/models");
+        select.replaceChildren(new Option("プリセットまたはモデル ID を使う", ""));
+        for (const model of data.models) {
+          const size = model.size_bytes == null ? "" : ` · ${(model.size_bytes / 1024 ** 3).toFixed(2)} GiB`;
+          const format = [model.format, model.quantization].filter(Boolean).join(" / ");
+          const option = new Option(`${model.name} (${format}${size})`, model.path);
+          option.dataset.key = model.key;
+          select.add(option);
+        }
+        if ([...select.options].some(option => option.value === previous)) select.value = previous;
+        $("lmstudio-status").textContent = data.models.length ? `${data.models.length} 件の保存済みモデル` : "LM Studio に保存済みのモデルはありません。";
+      } catch (err) {
+        select.replaceChildren(new Option("プリセットまたはモデル ID を使う", ""));
+        $("lmstudio-status").textContent = err.message;
+      }
+    }
+    $("btn-lmstudio-refresh").addEventListener("click", refreshLmStudioModels);
+    $("lmstudio-model").addEventListener("change", () => {
+      const option = $("lmstudio-model").selectedOptions[0];
+      if (option?.value) {
+        $("eng-model-id").value = option.dataset.key;
+        $("download-gguf").classList.add("hidden");
+        renderPresets();
+      }
+    });
+    refreshLmStudioModels();
+
     const charData = await apiJson("/api/characters");
     renderCharacters(charData.characters);
     await refreshStatus();
@@ -614,7 +650,7 @@
       await apiJson("/api/downloads/start", { method: "POST", body: JSON.stringify({ model_id: repo, filename }) });
       $("download-gguf").classList.add("hidden");
     }
-    $("eng-model-id").addEventListener("input", () => $("download-gguf").classList.add("hidden"));
+    $("eng-model-id").addEventListener("input", () => { $("download-gguf").classList.add("hidden"); $("lmstudio-model").value = ""; });
     $("btn-download").addEventListener("click", async () => {
       const repo = $("eng-model-id").value.trim();
       downloadBusy = true;
@@ -848,7 +884,10 @@
     $("btn-eng-load").addEventListener("click", async () => {
       const tier = state.vramTiers.find((t) => t.id === $("eng-vram-tier").value) || {};
       const thRaw = $("eng-threads").value.trim();
-      showToast("モデルを読み込んでいます（初回はダウンロードが発生します）", 6000);
+      const lmModel = $("lmstudio-model").value;
+      const preset = state.presets.find(p => p.hf_repo_id === $("eng-model-id").value.trim());
+      showToast(lmModel || preset?.runtime === "gguf_external" ? "LM Studio でモデルを読み込んでいます…" : "モデルを読み込んでいます（初回はダウンロードが発生します）", 6000);
+      $("btn-eng-load").disabled = true;
       try {
         const st = await apiJson("/api/load", {
           method: "POST",
@@ -861,6 +900,7 @@
             cpu_moe_threads: thRaw ? Number(thRaw) : null,
             cpu_only: $("eng-cpu-only").checked,
             use_ane: $("eng-use-ane").checked,
+            lm_studio_model: lmModel || null,
           }),
         });
         renderStatus(st);
@@ -868,6 +908,8 @@
       } catch (err) {
         showToast(`読込エラー: ${err.message}`, 6000);
         refreshStatus();
+      } finally {
+        $("btn-eng-load").disabled = false;
       }
     });
 
