@@ -2,16 +2,18 @@ from __future__ import annotations
 
 import argparse
 import csv
+import heapq
 import io
 import json
 import math
 import random
 import re
 import statistics
+from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence, TypeVar
 
-from edama_ft.collator import encode_sample_for_edama
+from edama_ft.collator import SegmentTokenMemo, encode_sample_for_edama
 from edama_ft.neon_character_kit import (
     CharacterProfile,
     render_minimal_profile_system_prompt,
@@ -19,6 +21,8 @@ from edama_ft.neon_character_kit import (
 )
 from edama_ft.text_utils import repair_mojibake
 from edama_ft.schema import ChatTurn, Domain, TrainingSample, write_jsonl_samples
+
+_T = TypeVar("_T")
 
 FIRST_PERSON_CANDIDATES: tuple[str, ...] = (
     "私",
@@ -403,6 +407,41 @@ def _resolve_tokenizer(tokenizer_or_path: Any | None) -> Any | None:
     return tokenizer_or_path
 
 
+def _char_trigrams(text: str) -> set[str]:
+    norm = " ".join(text.split())
+    if len(norm) <= 3:
+        return {norm}
+    return {norm[i : i + 3] for i in range(len(norm) - 2)}
+
+
+def deduplicate_near_duplicates(
+    items: Sequence[_T],
+    threshold: float = 0.85,
+    *,
+    key: Callable[[_T], str] = str,
+) -> list[_T]:
+    """Drop items whose character 3-gram Jaccard similarity to an earlier kept item reaches `threshold`."""
+    if not 0.0 < threshold <= 1.0:
+        raise ValueError(f"threshold must be in (0.0, 1.0], got {threshold!r}.")
+    gram_sets = [_char_trigrams(key(item)) for item in items]
+    frequency = Counter(gram for grams in gram_sets for gram in grams)
+    kept: list[int] = []
+    postings: defaultdict[str, list[int]] = defaultdict(list)
+    for idx, grams in enumerate(gram_sets):
+        # Sets at or above the threshold always share one of their (n - ceil(threshold * n) + 1) rarest grams.
+        prefix_len = len(grams) - math.ceil(threshold * len(grams) - 1e-9) + 1
+        prefix = heapq.nsmallest(prefix_len, grams, key=lambda gram: (frequency[gram], gram))
+        for other in {cand for gram in prefix for cand in postings[gram]}:
+            shared = len(grams & gram_sets[other])
+            if shared / (len(grams) + len(gram_sets[other]) - shared) >= threshold:
+                break
+        else:
+            kept.append(idx)
+            for gram in prefix:
+                postings[gram].append(idx)
+    return [items[idx] for idx in kept]
+
+
 DEFAULT_UNRELATED_CONTROLS: tuple[dict[str, str], ...] = (
     {
         "system": "あなたは一般的なアシスタントです。",
@@ -558,6 +597,7 @@ def build_character_dataset(
     seed: int = 42,
     minimal_system_ratio: float = 0.25,
     augment_lore_to_train: bool = True,
+    near_dup_threshold: float | None = None,
 ) -> dict[str, Any]:
     if domain not in ("rp", "novel"):
         raise ValueError(f"Unsupported domain: {domain!r}. Use 'rp' or 'novel'.")
@@ -573,6 +613,8 @@ def build_character_dataset(
     eff_first_person = first_person.strip() or (profile.first_person if profile is not None else "")
     mismatch_re = _build_first_person_mismatch_re(eff_first_person)
     tok = _resolve_tokenizer(tokenizer)
+    if tok is not None:
+        tok = SegmentTokenMemo(tok)
 
     raw_records: list[dict[str, Any]] = []
     for p in paths:
@@ -588,6 +630,7 @@ def build_character_dataset(
     meta_leak_ids: list[str] = []
     token_lengths: list[int] = []
 
+    unique_records: list[tuple[int, dict[str, Any], list[ChatTurn]]] = []
     for rec_idx, rec in enumerate(raw_records):
         dialogue = _normalize_dialogue_turns(rec.get("turns") or ())
         if not dialogue:
@@ -599,7 +642,22 @@ def build_character_dataset(
             duplicates_dropped += 1
             continue
         seen_keys.add(dedup_key)
+        unique_records.append((rec_idx, rec, dialogue))
 
+    near_duplicates_dropped = 0
+    if near_dup_threshold is not None:
+        before = len(unique_records)
+        unique_records = deduplicate_near_duplicates(
+            unique_records,
+            near_dup_threshold,
+            key=lambda entry: "\n".join(f"{t.role}:{t.content}" for t in entry[2]),
+        )
+        near_duplicates_dropped = before - len(unique_records)
+
+    if tok is not None:
+        tok.prime(dialogue for _, _, dialogue in unique_records)
+
+    for rec_idx, rec, dialogue in unique_records:
         sys_text = _resolve_system_text(
             idx=len(samples),
             existing_system=str(rec.get("system") or ""),
@@ -947,6 +1005,7 @@ def build_character_dataset(
         "raw_records": len(raw_records),
         "valid_before_dedup": len(raw_records) - invalid_dropped,
         "duplicates_dropped": duplicates_dropped,
+        "near_duplicates_dropped": near_duplicates_dropped,
         "invalid_dropped": invalid_dropped,
         "tokenizer_dropped": tokenizer_dropped,
         "total_valid": len(train_samples) + len(val_samples),
@@ -998,6 +1057,12 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--minimal-system-ratio", type=float, default=0.25)
     parser.add_argument("--no-augment-lore", action="store_true")
+    parser.add_argument(
+        "--near-dup-threshold",
+        type=float,
+        default=None,
+        help="Drop dialogues whose character 3-gram Jaccard similarity to an earlier one reaches this value (e.g. 0.85).",
+    )
     args = parser.parse_args()
 
     profile = CharacterProfile.from_json_file(args.profile) if args.profile else None
@@ -1019,6 +1084,7 @@ def main() -> int:
         seed=args.seed,
         minimal_system_ratio=args.minimal_system_ratio,
         augment_lore_to_train=not args.no_augment_lore,
+        near_dup_threshold=args.near_dup_threshold,
     )
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0

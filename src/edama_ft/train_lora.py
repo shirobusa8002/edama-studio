@@ -17,7 +17,7 @@ import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
 from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
 
-from edama_ft.collator import EncodedSample, collate_encoded_batch, encode_sample_for_edama
+from edama_ft.collator import EncodedSample, collate_encoded_batch, encode_samples_batch_for_edama
 from edama_ft.looped_lora import (
     LoopedLoraConfig,
     attach_looped_lora,
@@ -84,13 +84,8 @@ def _enable_grad_checkpointing(model: torch.nn.Module) -> None:
 
 
 def _encode_dataset(path: Path, tokenizer, max_seq_len: int) -> list[EncodedSample]:
-    samples = read_jsonl_samples(path)
-    encoded: list[EncodedSample] = []
-    for sample in samples:
-        item = encode_sample_for_edama(sample, tokenizer, max_seq_len=max_seq_len)
-        if item is not None:
-            encoded.append(item)
-    return encoded
+    encoded = encode_samples_batch_for_edama(read_jsonl_samples(path), tokenizer, max_seq_len=max_seq_len)
+    return [item for item in encoded if item is not None]
 
 
 def _make_length_grouped_batches(
@@ -289,6 +284,8 @@ def activate_hub_mamba_kernels() -> dict[str, str]:
         )
         return {}
 
+    # Keeps the autotuning results on disk; measuring them again costs several seconds at every start.
+    os.environ.setdefault("TRITON_CACHE_AUTOTUNING", "1")
     added_modules: list[str] = []
     try:
         import kernels

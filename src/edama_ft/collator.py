@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Any, Iterable, Sequence
 
 import torch
 
@@ -26,11 +26,10 @@ def _normalize_turns(turns: Sequence[ChatTurn]) -> list[ChatTurn]:
     return result
 
 
-def _encode_turn_segments(
+def _turn_segment_texts(
     turns: Sequence[ChatTurn],
-    tokenizer,
     supervise_all_assistant_turns: bool,
-) -> list[tuple[list[int], bool]] | None:
+) -> list[tuple[str, bool]] | None:
     last_user_idx = -1
     for i in range(len(turns) - 1, -1, -1):
         if turns[i].role == "user":
@@ -39,15 +38,13 @@ def _encode_turn_segments(
     if last_user_idx < 0:
         return None
 
-    segments: list[tuple[list[int], bool]] = []
+    segments: list[tuple[str, bool]] = []
     for idx, turn in enumerate(turns):
         content = turn.content.strip()
         if turn.role == "system":
-            text = f"<|im_start|>system\n{content}<|im_end|>\n"
-            segments.append((tokenizer.encode(text, add_special_tokens=False), False))
+            segments.append((f"<|im_start|>system\n{content}<|im_end|>\n", False))
         elif turn.role == "user":
-            text = f"<|im_start|>user\n{content}<|im_end|>\n"
-            segments.append((tokenizer.encode(text, add_special_tokens=False), False))
+            segments.append((f"<|im_start|>user\n{content}<|im_end|>\n", False))
         elif turn.role == "assistant":
             reasoning = turn.reasoning_content.strip()
             if idx > last_user_idx:
@@ -64,10 +61,10 @@ def _encode_turn_segments(
                 prefix = "<|im_start|>assistant\n"
                 body = f"{content}<|im_end|>"
                 supervise = supervise_all_assistant_turns
-            segments.append((tokenizer.encode(prefix, add_special_tokens=False), False))
-            segments.append((tokenizer.encode(body, add_special_tokens=False), supervise))
+            segments.append((prefix, False))
+            segments.append((body, supervise))
             if idx < len(turns) - 1:
-                segments.append((tokenizer.encode("\n", add_special_tokens=False), False))
+                segments.append(("\n", False))
     return segments
 
 
@@ -80,9 +77,10 @@ def encode_sample_for_edama(
     """Encode a sample matching edama-petit-0.1-31b-a3b generation prompt token boundaries."""
     turns = _normalize_turns(sample.turns)
     while True:
-        segments = _encode_turn_segments(turns, tokenizer, supervise_all_assistant_turns)
-        if segments is None:
+        segment_texts = _turn_segment_texts(turns, supervise_all_assistant_turns)
+        if segment_texts is None:
             return None
+        segments = [(tokenizer.encode(text, add_special_tokens=False), sup) for text, sup in segment_texts]
         total_len = sum(len(s) for s, _ in segments)
         if total_len <= max_seq_len or len(turns) <= 3:
             break
@@ -110,6 +108,49 @@ def encode_sample_for_edama(
     if not any(lbl != -100 for lbl in labels):
         return None
     return EncodedSample(input_ids=input_ids, labels=labels)
+
+
+class SegmentTokenMemo:
+    """Tokenizer facade that serves ChatML segments from one batched fast-tokenizer call.
+
+    `encode_sample_for_edama` still tokenizes segment by segment, so token boundaries cannot drift.
+    """
+
+    def __init__(self, tokenizer: Any) -> None:
+        self._tokenizer = tokenizer
+        self._ids: dict[str, list[int]] = {}
+
+    def prime(self, turn_lists: Iterable[Sequence[ChatTurn]]) -> None:
+        # Slow tokenizers loop in Python either way, so only the Rust backend gains from batching.
+        if not getattr(self._tokenizer, "is_fast", False):
+            return
+        texts: dict[str, None] = {}
+        for turns in turn_lists:
+            for text, _ in _turn_segment_texts(_normalize_turns(turns), True) or ():
+                if text not in self._ids:
+                    texts[text] = None
+        if texts:
+            batch = list(texts)
+            self._ids.update(zip(batch, self._tokenizer(batch, add_special_tokens=False)["input_ids"]))
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        if add_special_tokens:
+            return self._tokenizer.encode(text, add_special_tokens=True)
+        ids = self._ids.get(text)
+        if ids is None:
+            ids = self._ids[text] = self._tokenizer.encode(text, add_special_tokens=False)
+        return ids
+
+
+def encode_samples_batch_for_edama(
+    samples: Sequence[TrainingSample],
+    tokenizer: Any,
+    max_seq_len: int,
+    supervise_all_assistant_turns: bool = True,
+) -> list[EncodedSample | None]:
+    memo = SegmentTokenMemo(tokenizer)
+    memo.prime(sample.turns for sample in samples)
+    return [encode_sample_for_edama(s, memo, max_seq_len, supervise_all_assistant_turns) for s in samples]
 
 
 def collate_encoded_batch(
