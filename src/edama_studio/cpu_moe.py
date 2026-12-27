@@ -151,6 +151,13 @@ def _load_prebuilt_windows_kernel() -> tuple[Path, str] | None:
     return dll_path, "rust-prebuilt"
 
 
+def _load_prebuilt_macos_kernel() -> tuple[Path, str] | None:
+    if platform.system().lower() != "darwin" or platform.machine().lower() != "arm64":
+        return None
+    dylib = _PREBUILT_DIR / "edama_cpu_moe_macos_arm64.dylib"
+    return (dylib, "cpp-prebuilt") if dylib.is_file() else None
+
+
 def _build_rust_kernel() -> tuple[Path, str] | None:
     source_hash = _rust_source_hash()
     cargo = shutil.which("cargo")
@@ -188,7 +195,7 @@ def load_native_cpu_moe(force_rebuild: bool = False) -> NativeCpuMoeKernel | Non
             _CACHED_KERNEL = None
             return None
 
-        builders = [_build_cpp_kernel, _load_prebuilt_windows_kernel, _build_rust_kernel]
+        builders = [_load_prebuilt_macos_kernel, _build_cpp_kernel, _load_prebuilt_windows_kernel, _build_rust_kernel]
         if prefer == "rust":
             builders = [_load_prebuilt_windows_kernel, _build_rust_kernel, _build_cpp_kernel]
         for builder in builders:

@@ -607,11 +607,10 @@ class RuntimeManager:
         base_ref = self.model_id or self.last_model_id or "StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-ternary"
         out_dir = char_dir / "lora"
         job_id = f"train_{safe_slug}_{int(time.time())}"
+        trainer = ([sys.executable, "--train-lora"] if getattr(sys, "frozen", False)
+                   else [sys.executable, "-u", "-m", "edama_ft.train_lora"])
         cmd = [
-            sys.executable,
-            "-u",
-            "-m",
-            "edama_ft.train_lora",
+            *trainer,
             "--base-model",
             base_ref,
             "--train-file",

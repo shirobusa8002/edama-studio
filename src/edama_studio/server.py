@@ -12,7 +12,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 from edama_ft.schema import ChatTurn
 from edama_studio.compaction import (
@@ -93,6 +93,8 @@ def create_studio_server(
     manager: RuntimeManager,
     host: str = "127.0.0.1",
     port: int = 7860,
+    *,
+    desktop: bool = False,
 ) -> ThreadingHTTPServer:
     class StudioHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -100,10 +102,35 @@ def create_studio_server(
         def log_message(self, format: str, *args) -> None:
             return
 
+        def _desktop_origin_allowed(self, origin: str) -> bool:
+            try:
+                parts = urlsplit(origin)
+                return (parts.scheme in ("http", "https") and parts.hostname in ("127.0.0.1", "localhost", "::1")
+                        and parts.username is None and parts.password is None
+                        and not parts.path and not parts.query and not parts.fragment
+                        and (parts.port is None or 1 <= parts.port <= 65535))
+            except ValueError:
+                return False
+
         def _send_cors(self) -> None:
-            self.send_header("Access-Control-Allow-Origin", "*")
+            if not desktop:
+                self.send_header("Access-Control-Allow-Origin", "*")
+            elif self.headers.get("Origin") and self._desktop_origin_allowed(self.headers["Origin"]):
+                self.send_header("Access-Control-Allow-Origin", self.headers["Origin"])
             self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
             self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+
+        def _desktop_request_allowed(self) -> bool:
+            if not desktop:
+                return True
+            port = self.server.server_address[1]
+            host = self.headers.get("Host", "")
+            origin = self.headers.get("Origin")
+            if host in (f"127.0.0.1:{port}", f"localhost:{port}") and (origin is None or self._desktop_origin_allowed(origin)):
+                return True
+            self.close_connection = True
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid local origin"})
+            return False
 
         def _send_json(self, status: int, obj: Any) -> None:
             body = _json_bytes(obj)
@@ -169,12 +196,16 @@ def create_studio_server(
             self.end_headers()
 
         def do_OPTIONS(self) -> None:
+            if not self._desktop_request_allowed():
+                return
             self.send_response(HTTPStatus.NO_CONTENT)
             self._send_cors()
             self.send_header("Content-Length", "0")
             self.end_headers()
 
         def do_GET(self) -> None:
+            if not self._desktop_request_allowed():
+                return
             path = urlparse(self.path).path
             if path in ("/", "/index.html"):
                 self._send_file(_STATIC_DIR / "index.html", "text/html")
@@ -241,6 +272,8 @@ def create_studio_server(
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Unknown route: {path}"})
 
         def do_POST(self) -> None:
+            if not self._desktop_request_allowed():
+                return
             path = urlparse(self.path).path
             try:
                 body = self._read_json()

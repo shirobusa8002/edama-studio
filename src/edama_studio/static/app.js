@@ -416,7 +416,17 @@
     a.href = URL.createObjectURL(blob);
     a.download = filename;
     a.click();
-    URL.revokeObjectURL(a.href);
+    // WKWebView and other browsers may consume the blob asynchronously.
+    setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  }
+
+  async function copyText(text) {
+    const nativeClipboard = window.webkit?.messageHandlers?.edamaClipboard;
+    if (nativeClipboard) {
+      nativeClipboard.postMessage(text);
+      return;
+    }
+    await navigator.clipboard.writeText(text);
   }
 
   function samplingFields(prefix) {
@@ -859,12 +869,12 @@
     $("btn-close-howto").addEventListener("click", () => $("howto-modal").classList.add("hidden"));
     $("btn-copy-prompt").addEventListener("click", async () => {
       const p = "この AI_AGENT_HOWTO_JA.md の指示に従って、edama-petit-0.1-31b-a3b 日本語ロールプレイ特化モデル向けの「オリジナルキャラクター LoRA 用口調データセット」と「EngramEdit 用記憶パッチ」を作ってください。\nまずは質問プロトコルのラウンド 1 から私に質問を始めてください。";
-      await navigator.clipboard.writeText(p);
+      await copyText(p);
       showToast("開始プロンプトをコピーしました");
     });
     $("btn-copy-howto").addEventListener("click", async () => {
       if (state.howtoText) {
-        await navigator.clipboard.writeText(state.howtoText);
+        await copyText(state.howtoText);
         showToast("AI_AGENT_HOWTO_JA.md をコピーしました");
       }
     });
