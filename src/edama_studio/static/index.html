@@ -65,6 +65,20 @@
                 <input id="novel-max" type="number" step="64" min="128" max="4096" value="640" />
               </div>
             </div>
+            <div class="grid-3">
+              <div title="最有力候補の確率に対してこの割合より低い候補を除きます。0 で無効。">
+                <label class="label" for="novel-min-p">min-p</label>
+                <input id="novel-min-p" type="number" step="0.01" min="0" max="1" value="0" />
+              </div>
+              <div title="同じ言い回しの繰り返しが長いほど強く抑えます（DRY）。0 で無効、目安は 0.4〜0.8。">
+                <label class="label" for="novel-dry">言い回し抑制</label>
+                <input id="novel-dry" type="number" step="0.1" min="0" max="2" value="0" />
+              </div>
+              <div title="返答に一度出た語を出にくくします（presence penalty）。0 で無効。">
+                <label class="label" for="novel-presence">既出語抑制</label>
+                <input id="novel-presence" type="number" step="0.1" min="0" max="2" value="0" />
+              </div>
+            </div>
 
             <div class="btn-stack">
               <button id="btn-novel-plan" class="btn btn-novel-outline">1. プロット構成を生成</button>
@@ -182,6 +196,9 @@
               <button id="btn-rp-clear-kv" class="btn btn-ghost btn-sm" title="KV・Mamba-2 プレフィックスキャッシュを消去します">KVクリア</button>
               <label class="inline-num">temp <input id="rp-temp" type="number" step="0.05" min="0" max="2" value="0.7" /></label>
               <label class="inline-num">反復抑制 <input id="rp-rep" type="number" step="0.01" min="1.0" max="1.3" value="1.06" /></label>
+              <label class="inline-num" title="最有力候補の確率に対してこの割合より低い候補を除きます。0 で無効。">min-p <input id="rp-min-p" type="number" step="0.01" min="0" max="1" value="0" /></label>
+              <label class="inline-num" title="同じ言い回しの繰り返しが長いほど強く抑えます（DRY）。0 で無効、目安は 0.4〜0.8。">言い回し抑制 <input id="rp-dry" type="number" step="0.1" min="0" max="2" value="0" /></label>
+              <label class="inline-num" title="返答に一度出た語を出にくくします（presence penalty）。0 で無効。">既出語抑制 <input id="rp-presence" type="number" step="0.1" min="0" max="2" value="0" /></label>
               <label class="inline-num">最大 <input id="rp-max" type="number" step="32" min="64" max="2048" value="280" /></label>
               <button id="btn-rp-retry" class="btn btn-ghost btn-sm">再生成</button>
               <button id="btn-rp-clear" class="btn btn-ghost btn-sm">履歴クリア</button>

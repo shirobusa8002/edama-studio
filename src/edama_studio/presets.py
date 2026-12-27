@@ -35,7 +35,7 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
         recommended_min_vram_gib=6.0,
         supports_engram=True,
         supports_looped_lora=True,
-        summary="6-8 GiB VRAM でハイブリッド CPU-SIMD 実行、12 GiB 以上で 23/23 MoE 層を全 GPU 常駐できます。",
+        summary="6-8 GiB VRAM でハイブリッド CPU-SIMD 実行、12 GiB で 20/23、16 GiB 以上で全 MoE 層を GPU に常駐できます。",
         quant_kind="ternary",
     ),
     ModelPreset(
@@ -181,12 +181,12 @@ MODEL_PRESETS: tuple[ModelPreset, ...] = (
 )
 
 VRAM_TIERS: tuple[dict[str, Any], ...] = (
-    {"id": "6gb", "label": "6 GiB (ノートGPU向け)", "vram_budget_gib": 5.5, "headroom_gib": 1.8},
-    {"id": "8gb", "label": "8 GiB (RTX 4060等)", "vram_budget_gib": 7.3, "headroom_gib": 2.1},
-    {"id": "12gb", "label": "12 GiB (3値化 全GPU)", "vram_budget_gib": 11.4, "headroom_gib": 2.2},
-    {"id": "16gb", "label": "16 GiB (T4 / RTX 4080)", "vram_budget_gib": 15.0, "headroom_gib": 2.6},
-    {"id": "24gb", "label": "24 GiB (RTX 4090 / L4)", "vram_budget_gib": 22.8, "headroom_gib": 3.0},
-    {"id": "auto", "label": "自動 (空きVRAM基準)", "vram_budget_gib": None, "headroom_gib": 2.6},
+    {"id": "6gb", "label": "6 GiB (ノートGPU向け)", "vram_budget_gib": 5.5},
+    {"id": "8gb", "label": "8 GiB (RTX 4060等)", "vram_budget_gib": 7.3},
+    {"id": "12gb", "label": "12 GiB (RTX 4070等)", "vram_budget_gib": 11.4},
+    {"id": "16gb", "label": "16 GiB (3値化 全GPU)", "vram_budget_gib": 15.0},
+    {"id": "24gb", "label": "24 GiB (RTX 4090 / L4)", "vram_budget_gib": 22.8},
+    {"id": "auto", "label": "自動 (空きVRAM基準)", "vram_budget_gib": None},
 )
 
 NOVEL_TEMPLATES: tuple[dict[str, str], ...] = (

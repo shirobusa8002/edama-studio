@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import threading
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,6 +12,7 @@ import torch
 import torch.nn as nn
 from transformers import NemotronHConfig, NemotronHForCausalLM
 
+from edama_ft import engram
 from edama_ft.engram import EdamaEngramSidecar
 from edama_ft.schema import ChatTurn, EngramHyperConfig
 from edama_studio.compaction import EpochAnchorStore, HeuristicTokenEstimator, compact_rp_turns, estimate_turns_tokens
@@ -117,10 +119,9 @@ def _build_tiny_hybrid_model(vocab_size: int, seed: int = 11) -> NemotronHForCau
     )
     torch.manual_seed(seed)
     model = NemotronHForCausalLM(cfg).to(dtype=torch.float32)
-    # Suppress EOS on random weights so multi-token greedy decoding exercises multiple decode steps.
+    # Special tokens and white space score 0, which never wins against random weights, so replies have full length.
     with torch.no_grad():
-        model.lm_head.weight[3].fill_(-25.0)
-        model.lm_head.weight[1].fill_(-25.0)
+        model.lm_head.weight[:8] = 0.0
     return model.eval()
 
 
@@ -641,3 +642,79 @@ def test_upstream_llama_server_proxy_without_local_model(tmp_path: Path) -> None
         srv.server_close()
         mock_srv.shutdown()
         mock_srv.server_close()
+
+
+def test_prefill_size_follows_free_vram(monkeypatch) -> None:
+    cuda = torch.device("cuda:0")
+    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _dev: 300 * 2**20)
+    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _dev: 200 * 2**20)
+    monkeypatch.setitem(sys.modules, "mamba_ssm", object())
+    sizes = {}
+    for free_mib in (4000, 924, 412, 300):
+        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev, free=free_mib: (free * 2**20, 8 * 2**30))
+        sizes[free_mib] = KVCacheConfig().resolve_chunk_tokens(cuda)
+    assert sizes == {4000: 2048, 924: 2048, 412: 1024, 300: 256}
+    monkeypatch.delitem(sys.modules, "mamba_ssm")  # the reference Mamba code needs more memory per pass
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev: (4 * 2**30, 8 * 2**30))
+    assert KVCacheConfig().resolve_chunk_tokens(cuda) == 1024
+    assert KVCacheConfig(prefill_chunk_tokens=64).resolve_chunk_tokens(cuda) == 64
+    assert KVCacheConfig().resolve_chunk_tokens(torch.device("cpu")) == 128
+
+
+def test_engram_without_attention_keeps_no_attention_memory() -> None:
+    tok = _CacheTok()
+    sidecar = _build_active_sidecar(tok)
+    layer = sidecar.layers["1"]
+    ids = torch.tensor([tok.encode("銀の懐中時計を北の灯台で渡す約束です。")])
+    hidden = torch.randn(1, ids.shape[1], 64)
+
+    def chunked() -> torch.Tensor:
+        sidecar.reset_state()
+        parts = [layer(hidden[:, a:b], ids[:, a:b], session=sidecar._session, use_session=True) for a, b in ((0, 7), (7, 8), (8, 19))]
+        return torch.cat(parts, dim=1)
+
+    with torch.no_grad():
+        chunked()
+        assert sidecar._session.mem_keys[1].shape[1] == 19
+        layer.attn_scale.data.zero_()
+        assert torch.allclose(chunked(), layer(hidden[:, :19], ids[:, :19]), atol=1e-5)
+        assert not sidecar._session.mem_keys and not sidecar._session.mem_values
+
+
+def test_engram_attention_window_does_not_depend_on_the_prefill_size(monkeypatch) -> None:
+    monkeypatch.setattr(engram, "_SESSION_ATTN_WINDOW", 5)
+    tok = _CacheTok()
+    sidecar = _build_active_sidecar(tok)
+    layer = sidecar.layers["1"]
+    ids = torch.tensor([tok.encode("銀の懐中時計を北の灯台で渡す約束です。")])[:, :19]
+    hidden = torch.randn(1, 19, 64)
+
+    def run(*sizes: int) -> torch.Tensor:
+        sidecar.reset_state()
+        parts, start = [], 0
+        for size in sizes:
+            part = slice(start, start + size)
+            parts.append(layer(hidden[:, part], ids[:, part], session=sidecar._session, use_session=True))
+            start += size
+        return torch.cat(parts, dim=1)
+
+    with torch.no_grad():
+        one_by_one = run(*[1] * 19)
+        for sizes in ((19,), (3, 16), (7, 1, 11), (5, 5, 5, 4)):
+            assert torch.allclose(run(*sizes), one_by_one, atol=1e-5), sizes
+        assert sidecar._session.mem_keys[1].shape[1] == 5
+
+
+def test_engram_reload_keeps_every_saved_value_and_fills_missing_ones(tmp_path: Path) -> None:
+    from safetensors.torch import load_file, save_file
+
+    sidecar = _build_active_sidecar(_CacheTok())
+    sidecar.save_pretrained(tmp_path, dtype=torch.float32)
+    loaded = EdamaEngramSidecar.from_pretrained(tmp_path)
+    assert all(torch.equal(v, loaded.state_dict()[k]) for k, v in sidecar.state_dict().items())
+
+    path = tmp_path / "engram.safetensors"
+    save_file({k: v for k, v in load_file(str(path)).items() if "uni_" not in k and "attn_scale" not in k}, str(path))
+    layer = EdamaEngramSidecar.from_pretrained(tmp_path).layers["1"]
+    assert layer.attn_scale.item() == 0.0 and not layer.uni_proj.weight.any()
+    assert 0.01 < layer.uni_embed.weight.std().item() < 0.03

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import sys
 import threading
 from collections import OrderedDict
 from dataclasses import asdict, dataclass
@@ -25,10 +26,18 @@ class KVCacheConfig:
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
-    def resolve_chunk_tokens(self, cpu_moe_layers: int = 0) -> int:
+    def resolve_chunk_tokens(self, device: torch.device) -> int:
+        """Prompt tokens per forward pass. Larger passes are faster on a GPU, and need more free VRAM."""
         if int(self.prefill_chunk_tokens) > 0:
             return int(self.prefill_chunk_tokens)
-        return 16 if int(cpu_moe_layers) > 0 else 512
+        if device.type != "cuda":
+            return 128
+        free_bytes, _ = torch.cuda.mem_get_info(device)
+        free_bytes += torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device)
+        # The reference Mamba code, used where the hub kernels do not run (Windows), needs 1 GiB more at 2048 tokens.
+        if free_bytes >= 1024 * 1024 * 1024 and "mamba_ssm" in sys.modules:
+            return 2048
+        return 1024 if free_bytes >= 512 * 1024 * 1024 else 256
 
 
 @dataclass(frozen=True)
@@ -145,7 +154,7 @@ def _clone_value_for_snapshot(
         if compress_int8 and cpu_offload and is_kv_tensor and val.is_floating_point() and val.numel() > 0 and val.ndim >= 2:
             return quantize_per_head_token_int8(val)
         target_dev = torch.device("cpu") if cpu_offload else val.device
-        return val.detach().to(device=target_dev).clone()
+        return val.detach().to(device=target_dev, copy=True)
     if isinstance(val, QuantizedInt8Tensor):
         return QuantizedInt8Tensor(
             qdata=val.qdata.clone(),
@@ -192,7 +201,7 @@ def _restore_value_from_snapshot(val: Any, target_device: torch.device) -> Any:
     if isinstance(val, QuantizedInt8Tensor):
         return val.dequantize(target_device)
     if isinstance(val, torch.Tensor):
-        return val.detach().to(device=target_device).clone()
+        return val.detach().to(device=target_device, copy=True)
     if isinstance(val, dict):
         return {k: _restore_value_from_snapshot(v, target_device) for k, v in val.items()}
     if isinstance(val, list):
@@ -413,7 +422,6 @@ class HybridPrefixCache:
         full_input_ids: torch.Tensor,
         *,
         sidecar: EdamaEngramSidecar | None = None,
-        cpu_moe_layers: int = 0,
         abort_event: threading.Event | None = None,
     ) -> tuple[DynamicCache, int, int, dict[str, Any]]:
         text_config = _resolve_text_config(model)
@@ -444,7 +452,7 @@ class HybridPrefixCache:
             if sidecar is not None:
                 sidecar.reset_state()
 
-        chunk_tokens = self.config.resolve_chunk_tokens(cpu_moe_layers=cpu_moe_layers)
+        chunk_tokens = self.config.resolve_chunk_tokens(dev)
         kw_cache = cache_kwarg_name(model)
         pos = hit_tokens
         bsz = int(full_input_ids.shape[0])

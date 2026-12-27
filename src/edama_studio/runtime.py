@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import gc
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -34,6 +35,10 @@ from edama_studio.compaction import (
 from edama_studio.cpu_moe import install_hybrid_cpu_moe_patches, remove_hybrid_cpu_moe_patches
 from edama_studio.kv_cache import HybridPrefixCache, KVCacheConfig
 from edama_studio.presets import get_preset
+
+
+# An 8k token prompt needs about 1.1 GiB above the loaded weights, KV cache included.
+DEFAULT_HEADROOM_GIB = 1.2
 
 
 class RuntimeState(str, Enum):
@@ -99,7 +104,7 @@ class RuntimeManager:
         self.engram_path: str | None = None
         self.engram_cpu_offload: bool = True
         self.vram_budget_gib: float | None = None
-        self.headroom_gib: float = 2.2
+        self.headroom_gib: float = DEFAULT_HEADROOM_GIB
         self.hybrid_info: dict[str, Any] = {}
         self.last_gen_stats: dict[str, Any] = {}
         self.compaction_config = CompactionConfig()
@@ -179,7 +184,7 @@ class RuntimeManager:
                 except Exception:
                     pass
                 try:
-                    remove_hybrid_cpu_moe_patches(self.model)
+                    remove_hybrid_cpu_moe_patches(self.base_model_ref)
                 except Exception:
                     pass
             self.model = None
@@ -206,13 +211,13 @@ class RuntimeManager:
         model_id_or_path: str,
         *,
         vram_budget_gib: float | None = None,
-        headroom_gib: float = 2.2,
+        headroom_gib: float = DEFAULT_HEADROOM_GIB,
         lora_path: str | None = None,
         engram_path: str | None = None,
         engram_cpu_offload: bool = True,
         cpu_moe_threads: int | None = None,
         cpu_only: bool = False,
-        max_cpu_batch_tokens: int = 16,
+        max_cpu_batch_tokens: int | None = None,
     ) -> dict[str, Any]:
         preset = get_preset(model_id_or_path)
         if preset is not None and preset.runtime == "gguf_external":
@@ -277,6 +282,10 @@ class RuntimeManager:
                 num_threads=cpu_moe_threads,
                 max_cpu_batch_tokens=max_cpu_batch_tokens,
             )
+            if comp_dev.type == "cuda":
+                # Compiles and tunes the GPU kernels now, which would otherwise delay the first reply by seconds.
+                ids = tokenizer("こんばんは。", return_tensors="pt", add_special_tokens=False)["input_ids"].to(comp_dev)
+                model.generate(input_ids=ids, attention_mask=torch.ones_like(ids), max_new_tokens=2, do_sample=False)
             with self._lock:
                 self.base_model_ref = model
                 self.model = model
@@ -584,6 +593,8 @@ class RuntimeManager:
             str(max(10, int(max_steps) // 2)),
             "--resume",
         ]
+        # The trainer refuses to start when several GPUs are visible.
+        env = {"CUDA_VISIBLE_DEVICES": "0", **os.environ}
         job = TrainingJob(job_id=job_id, slug=safe_slug, command=cmd, output_dir=str(out_dir))
         self.jobs[job_id] = job
 
@@ -596,6 +607,7 @@ class RuntimeManager:
                     text=True,
                     encoding="utf-8",
                     errors="replace",
+                    env=env,
                 )
                 assert proc.stdout is not None
                 for line in proc.stdout:

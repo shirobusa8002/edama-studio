@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import mimetypes
+import socket
 import threading
 import time
 import urllib.error
@@ -20,9 +21,9 @@ from edama_studio.compaction import (
     compact_rp_turns,
     normalize_incoming_messages,
 )
-from edama_studio.generation import ThinkContentSplitter, collect_chat_completion, stream_chat_events
+from edama_studio.generation import SamplingParams, ThinkContentSplitter, collect_chat_completion, stream_chat_events
 from edama_studio.presets import list_presets_payload
-from edama_studio.runtime import RuntimeManager, RuntimeState
+from edama_studio.runtime import DEFAULT_HEADROOM_GIB, RuntimeManager, RuntimeState
 
 _PKG_DIR = Path(__file__).resolve().parent
 _STATIC_DIR = _PKG_DIR / "static"
@@ -49,6 +50,7 @@ def _sse_line(payload: dict[str, Any] | str) -> bytes:
 
 
 _FALLBACK_TOKEN_ESTIMATOR = HeuristicTokenEstimator()
+_CLIENT_GONE_ERRORS = (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)
 
 
 def _build_upstream_payload(
@@ -56,27 +58,32 @@ def _build_upstream_payload(
     *,
     model_name: str,
     stream: bool,
-    max_tokens: int,
-    temperature: float,
-    top_p: float,
-    top_k: int,
-    repetition_penalty: float,
+    sampling: SamplingParams,
     enable_thinking: bool,
 ) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "model": model_name,
         "messages": [t.to_dict() for t in turns],
         "stream": bool(stream),
-        "max_tokens": max(1, int(max_tokens)),
-        "temperature": float(temperature),
-        "top_p": float(top_p),
-        "top_k": int(top_k),
-        "repeat_penalty": float(repetition_penalty),
-        "repetition_penalty": float(repetition_penalty),
+        "max_tokens": max(1, sampling.max_new_tokens),
+        "temperature": sampling.temperature,
+        "top_p": sampling.top_p,
+        "top_k": sampling.top_k,
+        "repeat_penalty": sampling.repetition_penalty,
+        "repetition_penalty": sampling.repetition_penalty,
         "cache_prompt": True,
         "id_slot": 0,
         "chat_template_kwargs": {"enable_thinking": bool(enable_thinking)},
     }
+    # Fields the request left alone are not sent, so the defaults of the upstream server stay in effect.
+    optional = ["min_p", "presence_penalty", "frequency_penalty"]
+    if sampling.dry_multiplier:
+        optional += ["dry_multiplier", "dry_base", "dry_allowed_length", "dry_penalty_last_n"]
+    payload.update({name: getattr(sampling, name) for name in optional if getattr(sampling, name)})
+    if sampling.stop:
+        payload["stop"] = list(sampling.stop)
+    if sampling.seed is not None:
+        payload["seed"] = sampling.seed
     if stream:
         payload["stream_options"] = {"include_usage": True}
     return payload
@@ -111,11 +118,21 @@ def create_studio_server(
             if not path.is_file():
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": f"Not found: {path.name}"})
                 return
+            stat = path.stat()
+            etag = f'"{stat.st_mtime_ns:x}-{stat.st_size:x}"'
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(HTTPStatus.NOT_MODIFIED)
+                self.send_header("ETag", etag)
+                self._send_cors()
+                self.end_headers()
+                return
             data = path.read_bytes()
             ctype = content_type or mimetypes.guess_type(path.name)[0] or "application/octet-stream"
             if ctype.startswith("text/") or ctype == "application/javascript":
                 ctype = f"{ctype}; charset=utf-8"
             self.send_response(HTTPStatus.OK)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "no-cache")
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self._send_cors()
@@ -128,6 +145,19 @@ def create_studio_server(
                 return {}
             raw = self.rfile.read(length)
             return json.loads(raw.decode("utf-8"))
+
+        def _client_gone(self) -> bool:
+            """True once the client has closed the connection, which a reply without output would not notice otherwise."""
+            timeout = self.connection.gettimeout()
+            try:
+                self.connection.setblocking(False)
+                return self.connection.recv(1, socket.MSG_PEEK) == b""
+            except BlockingIOError:
+                return False
+            except OSError:
+                return True
+            finally:
+                self.connection.settimeout(timeout)
 
         def _begin_sse(self) -> None:
             self.close_connection = True
@@ -223,28 +253,36 @@ def create_studio_server(
                     manager.abort_event.set()
                     self._send_json(HTTPStatus.OK, {"aborted": True})
                     return
-                if path == "/api/unload":
-                    self._send_json(HTTPStatus.OK, manager.unload_model())
-                    return
-                if path == "/api/load":
-                    res = manager.load_model(
-                        str(body.get("model_id", "")),
-                        vram_budget_gib=body.get("vram_budget_gib"),
-                        headroom_gib=float(body.get("headroom_gib", 2.2)),
-                        lora_path=body.get("lora_path") or None,
-                        engram_path=body.get("engram_path") or None,
-                        engram_cpu_offload=bool(body.get("engram_cpu_offload", True)),
-                        cpu_moe_threads=body.get("cpu_moe_threads"),
-                        cpu_only=bool(body.get("cpu_only", False)),
-                    )
-                    self._send_json(HTTPStatus.OK, res)
-                    return
-                if path == "/api/adapters":
-                    res = manager.switch_adapters(
-                        lora_path=body.get("lora_path"),
-                        engram_path=body.get("engram_path"),
-                        engram_cpu_offload=body.get("engram_cpu_offload"),
-                    )
+                if path in ("/api/unload", "/api/load", "/api/adapters"):
+                    # These change the model itself. Loading and unloading end a running reply, adapters wait for the user.
+                    ends_reply = path != "/api/adapters"
+                    if ends_reply:
+                        manager.abort_event.set()
+                    if not manager._gen_lock.acquire(timeout=60.0 if ends_reply else 0.0):
+                        self._send_json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "別の生成または編集を実行中です。"})
+                        return
+                    try:
+                        if path == "/api/unload":
+                            res = manager.unload_model()
+                        elif path == "/api/load":
+                            res = manager.load_model(
+                                str(body.get("model_id", "")),
+                                vram_budget_gib=body.get("vram_budget_gib"),
+                                headroom_gib=float(body.get("headroom_gib") or DEFAULT_HEADROOM_GIB),
+                                lora_path=body.get("lora_path") or None,
+                                engram_path=body.get("engram_path") or None,
+                                engram_cpu_offload=bool(body.get("engram_cpu_offload", True)),
+                                cpu_moe_threads=body.get("cpu_moe_threads"),
+                                cpu_only=bool(body.get("cpu_only", False)),
+                            )
+                        else:
+                            res = manager.switch_adapters(
+                                lora_path=body.get("lora_path"),
+                                engram_path=body.get("engram_path"),
+                                engram_cpu_offload=body.get("engram_cpu_offload"),
+                            )
+                    finally:
+                        manager._gen_lock.release()
                     self._send_json(HTTPStatus.OK, res)
                     return
                 if path == "/api/compaction":
@@ -373,13 +411,9 @@ def create_studio_server(
             upstream_base: str,
             turns: list[ChatTurn],
             *,
+            sampling: SamplingParams,
             enable_thinking: bool,
             stop_on_think_end: bool,
-            max_new_tokens: int,
-            temperature: float,
-            top_p: float,
-            top_k: int,
-            repetition_penalty: float,
             compaction_stats: dict[str, Any] | None = None,
         ) -> None:
             if not manager._gen_lock.acquire(blocking=False):
@@ -409,11 +443,7 @@ def create_studio_server(
                     turns,
                     model_name=manager.model_id or "edama-studio",
                     stream=True,
-                    max_tokens=max_new_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    repetition_penalty=repetition_penalty,
+                    sampling=sampling,
                     enable_thinking=enable_thinking,
                 )
                 req = urllib.request.Request(
@@ -522,7 +552,7 @@ def create_studio_server(
                     )
                 )
                 self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
+            except _CLIENT_GONE_ERRORS:
                 manager.abort_event.set()
             except Exception as exc:
                 manager.last_error = str(exc)
@@ -542,12 +572,8 @@ def create_studio_server(
             *,
             model_name: str,
             stream: bool,
+            sampling: SamplingParams,
             enable_thinking: bool,
-            max_tokens: int,
-            temperature: float,
-            top_p: float,
-            top_k: int,
-            repetition_penalty: float,
             comp_dict: dict[str, Any],
         ) -> None:
             if not manager._gen_lock.acquire(blocking=False):
@@ -572,11 +598,7 @@ def create_studio_server(
                     turns,
                     model_name=model_name,
                     stream=stream,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    repetition_penalty=repetition_penalty,
+                    sampling=sampling,
                     enable_thinking=enable_thinking,
                 )
                 req = urllib.request.Request(
@@ -720,7 +742,7 @@ def create_studio_server(
                         )
                     self.wfile.write(_sse_line("[DONE]"))
                     self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
+            except _CLIENT_GONE_ERRORS:
                 manager.abort_event.set()
             except Exception as exc:
                 manager.last_error = str(exc)
@@ -741,27 +763,19 @@ def create_studio_server(
             self,
             turns: list[ChatTurn],
             *,
+            sampling: SamplingParams,
             enable_thinking: bool,
-            prefill_think: str | None,
-            stop_on_think_end: bool,
-            max_new_tokens: int,
-            temperature: float,
-            top_p: float,
-            top_k: int,
-            repetition_penalty: float,
+            prefill_think: str | None = None,
+            stop_on_think_end: bool = False,
             compaction_stats: dict[str, Any] | None = None,
         ) -> None:
             if manager.upstream_openai_url:
                 self._proxy_upstream_studio_sse(
                     manager.upstream_openai_url,
                     turns,
+                    sampling=sampling,
                     enable_thinking=enable_thinking,
                     stop_on_think_end=stop_on_think_end,
-                    max_new_tokens=max_new_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    repetition_penalty=repetition_penalty,
                     compaction_stats=compaction_stats,
                 )
                 return
@@ -770,9 +784,29 @@ def create_studio_server(
                 return
             lock_held = True
 
+            def _save_stats(st: dict[str, Any]) -> None:
+                manager.last_gen_stats = st
+
+            events = stream_chat_events(
+                manager.model,
+                manager.tokenizer,
+                turns,
+                sampling=sampling,
+                enable_thinking=enable_thinking,
+                prefill_think=prefill_think,
+                stop_on_think_end=stop_on_think_end,
+                sidecar=manager.sidecar,
+                prefix_cache=manager.prefix_cache,
+                abort_event=manager.abort_event,
+                is_cancelled=self._client_gone,
+                on_done_stats=_save_stats,
+                compaction_stats=compaction_stats,
+            )
+
             def _release_gen_lock() -> None:
                 nonlocal lock_held
                 if lock_held:
+                    events.close()  # returns once the generation thread has stopped
                     manager.state = RuntimeState.READY if manager.model is not None else RuntimeState.UNLOADED
                     lock_held = False
                     manager._gen_lock.release()
@@ -781,35 +815,13 @@ def create_studio_server(
             manager.state = RuntimeState.GENERATING
             self._begin_sse()
             try:
-                def _save_stats(st: dict[str, Any]) -> None:
-                    manager.last_gen_stats = st
-
-                cpu_moe_layers = int(manager.hybrid_info.get("cpu_moe_layers", 0))
-                for ev in stream_chat_events(
-                    manager.model,
-                    manager.tokenizer,
-                    turns,
-                    enable_thinking=enable_thinking,
-                    prefill_think=prefill_think,
-                    stop_on_think_end=stop_on_think_end,
-                    max_new_tokens=max_new_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    repetition_penalty=repetition_penalty,
-                    sidecar=manager.sidecar,
-                    prefix_cache=manager.prefix_cache,
-                    cpu_moe_layers=cpu_moe_layers,
-                    abort_event=manager.abort_event,
-                    on_done_stats=_save_stats,
-                    compaction_stats=compaction_stats,
-                ):
+                for ev in events:
                     if ev.get("type") in ("done", "error"):
                         _release_gen_lock()
                     self.wfile.write(_sse_line(ev))
                     self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                manager.abort_event.set()
+            except _CLIENT_GONE_ERRORS:
+                pass
             except Exception as exc:
                 manager.last_error = str(exc)
                 _release_gen_lock()
@@ -829,14 +841,9 @@ def create_studio_server(
             turns = [ChatTurn(role="system", content=system_p), ChatTurn(role="user", content=user_p)]
             self._stream_events_sse(
                 turns,
+                sampling=SamplingParams.from_request(body, max_new_tokens=360, repetition_penalty=1.05),
                 enable_thinking=True,
-                prefill_think=None,
                 stop_on_think_end=True,
-                max_new_tokens=int(body.get("max_tokens", 360)),
-                temperature=float(body.get("temperature", 0.7)),
-                top_p=float(body.get("top_p", 0.95)),
-                top_k=int(body.get("top_k", 20)),
-                repetition_penalty=float(body.get("repetition_penalty", 1.05)),
             )
 
         def _handle_novel_write(self, body: dict[str, Any]) -> None:
@@ -863,14 +870,9 @@ def create_studio_server(
             use_think = bool(body.get("enable_thinking", False)) and not plot
             self._stream_events_sse(
                 comp_res.turns,
+                sampling=SamplingParams.from_request(body, max_new_tokens=640, temperature=0.72, repetition_penalty=1.08),
                 enable_thinking=use_think,
                 prefill_think=str(plot) if plot else None,
-                stop_on_think_end=False,
-                max_new_tokens=int(body.get("max_tokens", 640)),
-                temperature=float(body.get("temperature", 0.72)),
-                top_p=float(body.get("top_p", 0.95)),
-                top_k=int(body.get("top_k", 20)),
-                repetition_penalty=float(body.get("repetition_penalty", 1.08)),
                 compaction_stats=comp_res.stats.to_dict(),
             )
 
@@ -896,14 +898,8 @@ def create_studio_server(
             )
             self._stream_events_sse(
                 comp_res.turns,
+                sampling=SamplingParams.from_request(body, max_new_tokens=280, repetition_penalty=1.06),
                 enable_thinking=bool(body.get("enable_thinking", False)),
-                prefill_think=None,
-                stop_on_think_end=False,
-                max_new_tokens=int(body.get("max_tokens", 280)),
-                temperature=float(body.get("temperature", 0.7)),
-                top_p=float(body.get("top_p", 0.95)),
-                top_k=int(body.get("top_k", 20)),
-                repetition_penalty=float(body.get("repetition_penalty", 1.06)),
                 compaction_stats=comp_res.stats.to_dict(),
             )
 
@@ -934,11 +930,7 @@ def create_studio_server(
             enable_thinking = bool(
                 body.get("enable_thinking", extra.get("enable_thinking", kwargs_t.get("enable_thinking", False)))
             )
-            max_tokens = int(body.get("max_tokens") or body.get("max_completion_tokens") or 320)
-            temperature = float(body.get("temperature", 0.7))
-            top_p = float(body.get("top_p", 0.95))
-            top_k = int(body.get("top_k", extra.get("top_k", 20)))
-            rep_pen = float(body.get("repetition_penalty", extra.get("repetition_penalty", 1.0)))
+            sampling = SamplingParams.from_request(body, max_new_tokens=320)
             stream = bool(body.get("stream", False))
             model_name = str(body.get("model") or manager.model_id or "edama-studio")
 
@@ -948,12 +940,8 @@ def create_studio_server(
                     turns,
                     model_name=model_name,
                     stream=stream,
+                    sampling=sampling,
                     enable_thinking=enable_thinking,
-                    max_tokens=max_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    repetition_penalty=rep_pen,
                     comp_dict=comp_dict,
                 )
                 return
@@ -966,9 +954,27 @@ def create_studio_server(
                 return
             lock_held = True
 
+            def _save_stats(st: dict[str, Any]) -> None:
+                manager.last_gen_stats = st
+
+            events = stream_chat_events(
+                manager.model,
+                manager.tokenizer,
+                turns,
+                sampling=sampling,
+                enable_thinking=enable_thinking,
+                sidecar=manager.sidecar,
+                prefix_cache=manager.prefix_cache,
+                abort_event=manager.abort_event,
+                is_cancelled=self._client_gone,
+                on_done_stats=_save_stats,
+                compaction_stats=comp_dict,
+            )
+
             def _release_gen_lock() -> None:
                 nonlocal lock_held
                 if lock_held:
+                    events.close()  # returns once the generation thread has stopped
                     manager.state = RuntimeState.READY if manager.model is not None else RuntimeState.UNLOADED
                     lock_held = False
                     manager._gen_lock.release()
@@ -976,28 +982,7 @@ def create_studio_server(
             manager.abort_event.clear()
             manager.state = RuntimeState.GENERATING
 
-            def _save_stats(st: dict[str, Any]) -> None:
-                manager.last_gen_stats = st
-
             try:
-                cpu_moe_layers = int(manager.hybrid_info.get("cpu_moe_layers", 0))
-                events = stream_chat_events(
-                    manager.model,
-                    manager.tokenizer,
-                    turns,
-                    enable_thinking=enable_thinking,
-                    max_new_tokens=max_tokens,
-                    temperature=temperature,
-                    top_p=top_p,
-                    top_k=top_k,
-                    repetition_penalty=rep_pen,
-                    sidecar=manager.sidecar,
-                    prefix_cache=manager.prefix_cache,
-                    cpu_moe_layers=cpu_moe_layers,
-                    abort_event=manager.abort_event,
-                    on_done_stats=_save_stats,
-                    compaction_stats=comp_dict,
-                )
                 if not stream:
                     done = collect_chat_completion(events)
                     st = done["stats"]
@@ -1012,7 +997,7 @@ def create_studio_server(
                             "object": "chat.completion",
                             "created": created,
                             "model": model_name,
-                            "choices": [{"index": 0, "message": msg, "finish_reason": "stop"}],
+                            "choices": [{"index": 0, "message": msg, "finish_reason": st.get("finish_reason", "stop")}],
                             "usage": {
                                 "prompt_tokens": int(st.get("prompt_tokens", 0)),
                                 "completion_tokens": int(st.get("completion_tokens", 0)),
@@ -1064,7 +1049,7 @@ def create_studio_server(
                             "object": "chat.completion.chunk",
                             "created": created,
                             "model": model_name,
-                            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                            "choices": [{"index": 0, "delta": {}, "finish_reason": st.get("finish_reason", "stop")}],
                             "usage": {
                                 "prompt_tokens": p_tok,
                                 "completion_tokens": c_tok,
@@ -1083,8 +1068,8 @@ def create_studio_server(
                         self.wfile.write(_sse_line({"error": {"message": ev["error"]}}))
                         self.wfile.write(_sse_line("[DONE]"))
                         self.wfile.flush()
-            except (BrokenPipeError, ConnectionResetError):
-                manager.abort_event.set()
+            except _CLIENT_GONE_ERRORS:
+                pass
             except Exception as exc:
                 manager.last_error = str(exc)
                 _release_gen_lock()

@@ -16,7 +16,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--cpu-only", action="store_true", help="Disable CUDA and run fully on CPU.")
     p.add_argument("--preload", default=None, help="Optional HF repo ID, preset ID, or local model directory to preload.")
     p.add_argument("--vram-budget-gib", type=float, default=None, help="Target VRAM budget in GiB (e.g. 7.3 for 8GB GPUs).")
-    p.add_argument("--headroom-gib", type=float, default=2.2)
+    p.add_argument("--headroom-gib", type=float, default=None, help="VRAM kept free for context and activations (default 1.2).")
     p.add_argument("--lora", default=None, help="Optional LoRA / Looped LoRA adapter directory.")
     p.add_argument("--engram", default=None, help="Optional EdamaEngramSidecar directory.")
     p.add_argument("--cpu-moe-threads", type=int, default=None)
@@ -44,7 +44,7 @@ def main() -> int:
     args = _parse_args()
     # Set CUDA_VISIBLE_DEVICES before importing torch so only one physical GPU is exposed.
     if args.cpu_only:
-        os.environ["CUDA_VISIBLE_DEVICES"] = ""
+        os.environ["CUDA_VISIBLE_DEVICES"] = "-1"  # Windows treats an empty value as unset
     else:
         os.environ["CUDA_VISIBLE_DEVICES"] = str(int(args.gpu))
 
@@ -70,7 +70,7 @@ def main() -> int:
         status = manager.load_model(
             args.preload,
             vram_budget_gib=args.vram_budget_gib,
-            headroom_gib=args.headroom_gib,
+            **({} if args.headroom_gib is None else {"headroom_gib": args.headroom_gib}),
             lora_path=args.lora,
             engram_path=args.engram,
             engram_cpu_offload=True,

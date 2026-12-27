@@ -381,6 +381,7 @@
           temperature: Number($("novel-temp").value),
           repetition_penalty: Number($("novel-rep").value),
           max_tokens: Number($("novel-max").value),
+          ...samplingFields("novel"),
         },
         (ev) => {
           if (ev.type === "content_delta") {
@@ -416,30 +417,47 @@
     URL.revokeObjectURL(a.href);
   }
 
+  function samplingFields(prefix) {
+    return {
+      min_p: Number($(`${prefix}-min-p`).value),
+      dry_multiplier: Number($(`${prefix}-dry`).value),
+      presence_penalty: Number($(`${prefix}-presence`).value),
+    };
+  }
+
+  function rpMessageNode(m) {
+    const div = document.createElement("div");
+    div.className = `msg msg-${m.role}`;
+    const role = document.createElement("div");
+    role.className = "msg-role";
+    role.textContent = m.role === "user" ? "あなた" : "キャラクター";
+    div.appendChild(role);
+    if (m.reasoning_content) {
+      const th = document.createElement("div");
+      th.className = "msg-think";
+      th.textContent = m.reasoning_content;
+      div.appendChild(th);
+    }
+    const body = document.createElement("div");
+    body.textContent = m.content;
+    div.appendChild(body);
+    return div;
+  }
+
   function renderRpMessages() {
     const box = $("rp-messages");
-    const empty = $("rp-empty");
     box.querySelectorAll(".msg").forEach((n) => n.remove());
-    empty.classList.toggle("hidden", state.rpMessages.length > 0);
-    for (const m of state.rpMessages) {
-      const div = document.createElement("div");
-      div.className = `msg msg-${m.role}`;
-      const role = document.createElement("div");
-      role.className = "msg-role";
-      role.textContent = m.role === "user" ? "あなた" : "キャラクター";
-      div.appendChild(role);
-      if (m.reasoning_content) {
-        const th = document.createElement("div");
-        th.className = "msg-think";
-        th.textContent = m.reasoning_content;
-        div.appendChild(th);
-      }
-      const body = document.createElement("div");
-      body.textContent = m.content;
-      div.appendChild(body);
-      box.appendChild(div);
-    }
+    $("rp-empty").classList.toggle("hidden", state.rpMessages.length > 0);
+    box.append(...state.rpMessages.map(rpMessageNode));
     box.scrollTop = box.scrollHeight;
+  }
+
+  // Follows the reply only while the reader is at the end, so earlier lines stay readable during generation.
+  function updateStreamingRpMessage(m) {
+    const box = $("rp-messages");
+    const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 64;
+    box.lastElementChild.replaceWith(rpMessageNode(m));
+    if (atEnd) box.scrollTop = box.scrollHeight;
   }
 
   async function sendRpTurn(retry = false) {
@@ -471,20 +489,21 @@
           temperature: Number($("rp-temp").value),
           repetition_penalty: Number($("rp-rep").value || 1.06),
           max_tokens: Number($("rp-max").value),
+          ...samplingFields("rp"),
         },
         (ev) => {
           if (ev.type === "think_delta") {
             pending.reasoning_content += ev.text;
-            renderRpMessages();
+            updateStreamingRpMessage(pending);
           } else if (ev.type === "content_delta") {
             pending.content += ev.text;
-            renderRpMessages();
+            updateStreamingRpMessage(pending);
           } else if (ev.type === "error") {
             throw new Error(ev.error);
           } else if (ev.type === "done") {
             if (ev.content) pending.content = ev.content;
             if (ev.reasoning_content) pending.reasoning_content = ev.reasoning_content;
-            renderRpMessages();
+            updateStreamingRpMessage(pending);
             if (ev.stats?.compacted) {
               showToast(`文脈を自動圧縮しました (${ev.stats.raw_prompt_tokens}→${ev.stats.prompt_tokens} tok / 退避 ${ev.stats.evicted_turns} ターン)`, 4000);
             }
@@ -739,7 +758,6 @@
           body: JSON.stringify({
             model_id: $("eng-model-id").value.trim(),
             vram_budget_gib: tier.vram_budget_gib,
-            headroom_gib: tier.headroom_gib || 2.2,
             lora_path: $("eng-lora").value.trim() || null,
             engram_path: $("eng-engram").value.trim() || null,
             engram_cpu_offload: $("eng-offload-engram").checked,
