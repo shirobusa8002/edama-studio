@@ -16,6 +16,8 @@ from transformers import AutoTokenizer
 
 from edama_ft.schema import EngramHyperConfig
 
+_SESSION_ATTN_WINDOW = 2048  # positions that the attention can see during generation
+
 
 def _is_prime(n: int) -> bool:
     if n < 2:
@@ -303,9 +305,11 @@ class EdamaEngramLayer(nn.Module):
         nn.init.zeros_(self.uni_proj.weight)
 
     def _ensure_device(self, device: torch.device) -> None:
-        if self.key_proj.weight.device == device and self.hasher.lookup_table.device == device:
+        # The hasher stays with the embedding tables, so an offloaded layer downloads the token ids and nothing else.
+        table_device = torch.device("cpu") if self.multi_head_embedding.cpu_offload else device
+        if self.key_proj.weight.device == device and self.hasher.lookup_table.device == table_device:
             return
-        self.hasher.to(device)
+        self.hasher.to(table_device)
         self.key_proj.to(device=device)
         self.value_proj.to(device=device)
         self.key_norm.to(device=device)
@@ -323,6 +327,7 @@ class EdamaEngramLayer(nn.Module):
         raw_ids: torch.Tensor,
         prev_compressed: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        raw_ids = raw_ids.to(self.hasher.lookup_table.device)
         hashes, new_prev = self.hasher(raw_ids, prev_compressed=prev_compressed)
         embeds = self.multi_head_embedding(hashes).flatten(start_dim=-2)
         clamped = raw_ids.clamp(min=0, max=self.hasher.lookup_table.numel() - 1)
@@ -366,49 +371,41 @@ class EdamaEngramLayer(nn.Module):
 
         delta = (gated_value + conv_out) * self.output_scale.to(dtype=target_dtype)
 
-        attn_active = self.attn_scale.requires_grad or float(self.attn_scale.detach().abs().item()) > 0.0
-        if attn_active or use_session:
+        if use_prev and session is not None:
+            attn_active = self.layer_id in session.mem_keys  # decided when the session started
+        else:
+            # Published adapters have a scale of 0, so the attention and its memory only cost time outside training.
+            trainable = torch.is_grad_enabled() and self.attn_scale.requires_grad
+            attn_active = trainable or bool(self.attn_scale.detach().abs().item() > 0.0)
+        if attn_active:
             bsz, seq_len, _ = normed_query.shape
             attn_mask: torch.Tensor | None = None
-            if use_prev and session is not None and self.layer_id in session.mem_keys:
-                k_all = torch.cat(
-                    [session.mem_keys[self.layer_id].to(device=normed_key.device, dtype=target_dtype), normed_key],
-                    dim=1,
-                )[:, -2048:, :]
-                v_all = torch.cat(
-                    [session.mem_values[self.layer_id].to(device=raw_val.device, dtype=target_dtype), raw_val],
-                    dim=1,
-                )[:, -2048:, :]
-                is_causal_flag = False
-            else:
-                k_all = normed_key
-                v_all = raw_val
-                is_causal_flag = seq_len > 1
-
+            k_all, v_all = normed_key, raw_val
+            if use_prev and session is not None:
+                k_all = torch.cat([session.mem_keys[self.layer_id].to(device=k_all.device, dtype=target_dtype), k_all], dim=1)
+                v_all = torch.cat([session.mem_values[self.layer_id].to(device=v_all.device, dtype=target_dtype), v_all], dim=1)
             if use_session and session is not None:
-                session.mem_keys[self.layer_id] = k_all.detach()
-                session.mem_values[self.layer_id] = v_all.detach()
+                # Each position sees itself and the ones before it in the window, however the prompt was split into passes.
+                window = _SESSION_ATTN_WINDOW
+                k_all, v_all = k_all[:, 1 - seq_len - window :], v_all[:, 1 - seq_len - window :]
+                session.mem_keys[self.layer_id] = k_all[:, -window:].detach()
+                session.mem_values[self.layer_id] = v_all[:, -window:].detach()
+                past = k_all.shape[1] - seq_len
+                if seq_len > 1 and past + seq_len > min(seq_len, window):
+                    attn_mask = torch.ones((seq_len, past + seq_len), dtype=torch.bool, device=k_all.device)
+                    attn_mask = attn_mask.tril(past).triu(past - window + 1)
 
-            if attn_active:
-                head_dim = self.hidden_size // self.num_attn_heads
-                q_h = normed_query.view(bsz, seq_len, self.num_attn_heads, head_dim).transpose(1, 2)
-                k_h = k_all.view(bsz, k_all.shape[1], self.num_attn_heads, head_dim).transpose(1, 2)
-                v_h = v_all.view(bsz, v_all.shape[1], self.num_attn_heads, head_dim).transpose(1, 2)
-                if seq_len > 1 and k_all.shape[1] > seq_len:
-                    attn_mask = torch.ones(
-                        (seq_len, k_all.shape[1]),
-                        dtype=torch.bool,
-                        device=q_h.device,
-                    ).tril(diagonal=k_all.shape[1] - seq_len)
-                    is_causal_flag = False
-                elif use_prev and seq_len > 1 and k_all.shape[1] == seq_len:
-                    is_causal_flag = True
-                attn_out = (
-                    F.scaled_dot_product_attention(q_h, k_h, v_h, attn_mask=attn_mask, is_causal=is_causal_flag)
-                    .transpose(1, 2)
-                    .reshape(bsz, seq_len, self.hidden_size)
-                )
-                delta = delta + attn_out * self.attn_scale.to(dtype=target_dtype)
+            head_dim = self.hidden_size // self.num_attn_heads
+            q_h = normed_query.view(bsz, seq_len, self.num_attn_heads, head_dim).transpose(1, 2)
+            k_h = k_all.view(bsz, k_all.shape[1], self.num_attn_heads, head_dim).transpose(1, 2)
+            v_h = v_all.view(bsz, v_all.shape[1], self.num_attn_heads, head_dim).transpose(1, 2)
+            is_causal = seq_len > 1 and attn_mask is None
+            attn_out = (
+                F.scaled_dot_product_attention(q_h, k_h, v_h, attn_mask=attn_mask, is_causal=is_causal)
+                .transpose(1, 2)
+                .reshape(bsz, seq_len, self.hidden_size)
+            )
+            delta = delta + attn_out * self.attn_scale.to(dtype=target_dtype)
 
         return delta.to(dtype=hidden_states.dtype)
 
@@ -464,7 +461,7 @@ class EdamaEngramSidecar(nn.Module):
 
     def move_to_device(self, device: torch.device | str, dtype: torch.dtype = torch.bfloat16) -> EdamaEngramSidecar:
         for layer in self.layers.values():
-            layer.hasher.to(device)
+            layer.hasher.to("cpu" if self.cpu_offload else device)
             layer.key_proj.to(device=device, dtype=dtype)
             layer.value_proj.to(device=device, dtype=dtype)
             layer.key_norm.to(device=device, dtype=dtype)
@@ -476,12 +473,6 @@ class EdamaEngramSidecar(nn.Module):
             if self.cpu_offload:
                 layer.multi_head_embedding.to(device="cpu", dtype=dtype)
                 layer.uni_embed.to(device="cpu", dtype=dtype)
-                for emb_mod in (layer.multi_head_embedding.embedding, layer.uni_embed):
-                    if not emb_mod.weight.is_pinned():
-                        try:
-                            emb_mod.weight.data = emb_mod.weight.data.pin_memory()
-                        except RuntimeError:
-                            pass
             else:
                 layer.multi_head_embedding.to(device=device, dtype=dtype)
                 layer.uni_embed.to(device=device, dtype=dtype)
@@ -496,7 +487,7 @@ class EdamaEngramSidecar(nn.Module):
             if device is None:
                 return {int(k): v.detach().clone() for k, v in src.items()}
             target = torch.device(device)
-            return {int(k): v.detach().to(device=target).clone() for k, v in src.items()}
+            return {int(k): v.detach().to(device=target, copy=True) for k, v in src.items()}
 
         return EngramSessionState(
             prev_compressed=_clone_map(self._session.prev_compressed),
@@ -510,7 +501,7 @@ class EdamaEngramSidecar(nn.Module):
             if device is None:
                 return {int(k): v.detach().clone() for k, v in src.items()}
             target = torch.device(device)
-            return {int(k): v.detach().to(device=target).clone() for k, v in src.items()}
+            return {int(k): v.detach().to(device=target, copy=True) for k, v in src.items()}
 
         self._session = EngramSessionState(
             prev_compressed=_restore_map(state.prev_compressed),
@@ -553,13 +544,18 @@ class EdamaEngramSidecar(nn.Module):
         lookup = sd[f"layers.{first_key}.hasher.lookup_table"]
         pad_idx = min(max(cfg.pad_id, 0), lookup.numel() - 1)
         compressed_pad_id = int(lookup[pad_idx].item())
-        sidecar = cls(cfg=cfg, lookup_table=lookup, compressed_pad_id=compressed_pad_id, cpu_offload=cpu_offload)
-        default_sd = sidecar.state_dict()
+        # Built without values, because filling the tables with random numbers takes longer than reading the file.
+        with torch.device("meta"):
+            sidecar = cls(cfg=cfg, lookup_table=lookup, compressed_pad_id=compressed_pad_id, cpu_offload=cpu_offload)
+        sidecar.to_empty(device="cpu")
+        shapes = {k: v.shape for k, v in sidecar.state_dict().items()}
         for lid in cfg.layer_ids:
             for suffix in ("attn_scale", "uni_embed.weight", "uni_proj.weight"):
                 full_k = f"layers.{lid}.{suffix}"
                 if full_k not in sd:
-                    sd[full_k] = default_sd[full_k].clone()
+                    sd[full_k] = torch.zeros(shapes[full_k])
+                    if suffix == "uni_embed.weight":
+                        nn.init.normal_(sd[full_k], std=0.02)
         sidecar.load_state_dict(sd, strict=True)
         return sidecar
 
