@@ -257,7 +257,7 @@
       <div class="engine-grid">
         <div class="card">
           <h2 class="section-title">モデル選択と VRAM 配分</h2>
-          <p class="hint">非 Expert 層（3.46 GiB）だけを GPU に常駐し、オフロードした MoE 層は C++/Rust ネイティブ SIMD カーネルで CPU RAM 上から直接計算します。</p>
+          <p class="hint">GPU メモリ予算に応じて Expert 層を GPU に配置します。残りの Expert は CPU で計算します。Mac の GPU と CPU はメモリを共有します。</p>
 
           <div id="preset-grid" class="preset-grid"></div>
 

@@ -564,6 +564,10 @@
     const presetsData = await apiJson("/api/presets");
     state.presets = presetsData.models || [];
     state.vramTiers = presetsData.vram_tiers || [];
+    const initialStatus = await apiJson("/api/status");
+    if (initialStatus.gpu?.backend === "mps") {
+      state.vramTiers.push({ id: "experts-cpu", label: "Expert は CPU（GPU 併用）", vram_budget_gib: 0 });
+    }
     state.novelTemplates = presetsData.novel_templates || [];
     renderPresets();
 

@@ -19,6 +19,7 @@ from edama_ft.compact_moe import (
     _estimate_non_expert_bytes,
     _iter_safetensors_sequential,
     _list_checkpoint_shards,
+    _mps_budget_gib,
     _set_nested_tensor,
 )
 from edama_ft.routed_experts import QuantizedExperts, pinned_empty
@@ -670,6 +671,8 @@ def load_ternary_edama_model(
         free_gib = torch.cuda.mem_get_info(device_index)[0] / (1024**3)
         # A budget above the free VRAM would push the last layers into slow shared memory.
         effective_budget_gib = free_gib if vram_budget_gib is None else min(free_gib, float(vram_budget_gib))
+    elif target_dev.type == "mps":
+        effective_budget_gib = _mps_budget_gib(vram_budget_gib)
     else:
         effective_budget_gib = 15.0 if vram_budget_gib is None else float(vram_budget_gib)
 
@@ -700,12 +703,12 @@ def load_ternary_edama_model(
     eff_headroom_gib = 0.0 if (non_expert_bytes < 100 * (1024**2) and effective_budget_gib < 1.0) else headroom_gib
     avail_for_moe_bytes = max(0.0, (effective_budget_gib - eff_headroom_gib) * (1024**3) - non_expert_bytes)
     num_gpu_moe = min(len(moe_layer_ids), int(avail_for_moe_bytes // max(1, per_moe_bytes)))
-    gpu_moe_set = set(moe_layer_ids[:num_gpu_moe]) if target_dev.type == "cuda" else set()
+    gpu_moe_set = set(moe_layer_ids[:num_gpu_moe]) if target_dev.type in ("cuda", "mps") else set()
 
     experts_by_layer: dict[int, TernaryNemotronHExperts] = {}
     loaded_bufs: dict[int, set[str]] = {}
     for layer_idx in moe_layer_ids:
-        on_gpu = (layer_idx in gpu_moe_set) and (target_dev.type == "cuda")
+        on_gpu = layer_idx in gpu_moe_set
         mod = TernaryNemotronHExperts(
             config,
             group_size=64,

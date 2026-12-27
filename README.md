@@ -144,7 +144,7 @@ pip install -e .
 
 #### macOS（Apple Silicon）
 
-macOS 14 以降の Apple Silicon では、PyTorch の MPS を使って非 Expert 層を Apple GPU で実行し、量子化された MoE Expert は共有メモリ上に置いて CPU で計算します。Python 3.11 以降と、CPU カーネルのビルドに使う Xcode Command Line Tools が必要です。
+macOS 14 以降の Apple Silicon では、PyTorch 2.5 以降の MPS を使い、非 Expert 層と、メモリ予算に収まる量子化 MoE Expert を Apple GPU で実行します。残りの Expert は CPU で計算します。Python 3.11 以降と、CPU カーネルのビルドに使う Xcode Command Line Tools が必要です。
 
 ##### Mac アプリ
 
@@ -183,7 +183,7 @@ edama-studio --preload rp-ternary --open-browser
 
 - 厳密 3 値化 RP モデルは初回に約 12.2 GiB をダウンロードします。モデル、依存パッケージ、一時ファイルのため十分な空き容量が必要です。モデルのキャッシュ先は起動前に `HF_HOME` 環境変数で変更できます。
 - Apple GPU と CPU はシステムメモリを共有します。モデル本体に加え、OS、コンテキスト、Engram、学習時の勾配などの余裕が必要です。必要量と速度はモデル・入力長・実行する機能で変わります。
-- `--vram-budget-gib` は CUDA 用の Expert 配置設定で、MPS のメモリ上限にはなりません。Mac では Expert を CPU に配置します。CUDA Graph と CUDA 専用の高速カーネルは使用しません。
+- Mac でも「VRAM バジェット」または `--vram-budget-gib` に従って Expert の GPU 配置を決めます。「Expert は CPU」を選ぶと非 Expert 層は GPU のまま Expert を CPU に置けます。自動設定では MPS の推奨ワーキングセットから、このプロセスが既に確保した GPU メモリを引いた値を使います。指定値が推奨残量を超える場合も残量に制限し、推論用の余裕を確保します。これは配置の目安であり、実行中の GPU メモリ使用量を制限するものではありません。他のアプリとメモリを共有するため、実際の空き容量にも注意してください。CUDA Graph と CUDA 専用の高速カーネルは使用しません。
 - GPU が使えない環境や macOS 13 以前では CPU が選択されます。`--cpu-only` を付けると、画面から後で読み込むモデルも含めて CPU のみで実行します。CPU 実行の速度と必要メモリは環境によって大きく変わります。
 - LoRA 学習には MPS または CUDA が必要です。学習は別プロセスでモデルを読み込むため、推論モデルと同時に置くと共有メモリを多く使います。必要に応じて画面から推論モデルをアンロードしてから学習してください。MPS 利用時は VRAM の空き容量による事前検査は行いません。
 

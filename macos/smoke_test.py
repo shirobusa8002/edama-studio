@@ -97,6 +97,8 @@ def main() -> int:
                 assert b"Edama Studio" in urllib.request.urlopen(base + "/").read()
                 status = post("/api/load", {"model_id": str(model), "use_ane": args.ane})
                 assert status["compute_device"] == "mps"
+                assert status["hybrid_engine"]["gpu_moe_layers"] == 1
+                assert status["hybrid_engine"]["gpu_backend"] == "mps_pytorch"
                 assert "prebuilt/edama_cpu_moe_macos_arm64.dylib" in status["hybrid_engine"]["kernel_path"]
                 if args.ane:
                     assert status["ane"]["planned_ane_layers"] == 1

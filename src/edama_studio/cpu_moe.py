@@ -544,7 +544,8 @@ def install_hybrid_cpu_moe_patches(
     return {
         "backend": kernel.backend_name if kernel is not None else ("pytorch_gpu_bmm_fallback" if on_gpu else "pytorch_fallback"),
         "kernel_path": str(kernel.path) if kernel is not None else None,
-        "gpu_backend": f"cuda_fused_v{cuda_kernel.version}" if cuda_kernel is not None else "pytorch_fallback",
+        "gpu_backend": (f"cuda_fused_v{cuda_kernel.version}" if cuda_kernel is not None
+                        else "mps_pytorch" if model_device.type == "mps" else "pytorch_fallback"),
         "gpu_kernel_path": str(cuda_kernel.path) if cuda_kernel is not None else None,
         "has_avx2_fma": bool(kernel is not None and kernel.has_avx2_fma),
         "has_multithread": bool(kernel is not None and kernel.has_openmp_or_pool),

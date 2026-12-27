@@ -22,6 +22,12 @@ from edama_ft.int4_cache import (
 )
 from edama_ft.routed_experts import QuantizedExperts, pinned_empty
 
+
+def _mps_budget_gib(requested: float | None) -> float:
+    """Budget remaining in Metal's recommended working set before loading the model."""
+    available = max(0, torch.mps.recommended_max_memory() - torch.mps.driver_allocated_memory()) / (1024**3)
+    return available if requested is None else max(0.0, min(available, float(requested)))
+
 _SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
     "BF16": torch.bfloat16,
     "F32": torch.float32,
@@ -316,6 +322,8 @@ def load_compact_edama_model(
         free_gib = torch.cuda.mem_get_info(device_index)[0] / (1024**3)
         # A budget above the free VRAM would push the last layers into slow shared memory.
         effective_budget_gib = free_gib if vram_budget_gib is None else min(free_gib, float(vram_budget_gib))
+    elif target_dev.type == "mps":
+        effective_budget_gib = _mps_budget_gib(vram_budget_gib)
     else:
         effective_budget_gib = 16.0 if vram_budget_gib is None else float(vram_budget_gib)
 
@@ -372,13 +380,13 @@ def load_compact_edama_model(
     eff_headroom_gib = 0.0 if (non_expert_bytes < 100 * (1024**2) and effective_budget_gib < 1.0) else headroom_gib
     avail_for_moe_bytes = max(0.0, (effective_budget_gib - eff_headroom_gib) * (1024**3) - non_expert_bytes)
     num_gpu_moe = min(len(moe_layer_ids), int(avail_for_moe_bytes // max(1, per_moe_bytes)))
-    gpu_moe_set = set(moe_layer_ids[:num_gpu_moe])
+    gpu_moe_set = set(moe_layer_ids[:num_gpu_moe]) if target_dev.type in ("cuda", "mps") else set()
 
     quant_dev = target_dev
     experts_by_layer: dict[int, Int4NemotronHExperts] = {}
     loaded_slots: dict[int, set[tuple[int, str]]] = {}
     for layer_idx in moe_layer_ids:
-        on_gpu = (layer_idx in gpu_moe_set) and (target_dev.type == "cuda")
+        on_gpu = layer_idx in gpu_moe_set
         storage_dev = target_dev if on_gpu else torch.device("cpu")
         mod = Int4NemotronHExperts(
             config,
@@ -492,8 +500,8 @@ def load_compact_edama_model(
         "headroom_gib": eff_headroom_gib,
         "non_expert_gib": non_expert_bytes / (1024**3),
         "per_moe_layer_gib": per_moe_bytes / (1024**3),
-        "gpu_moe_layers": len(gpu_moe_set) if target_dev.type == "cuda" else 0,
-        "cpu_moe_layers": len(moe_layer_ids) - (len(gpu_moe_set) if target_dev.type == "cuda" else 0),
+        "gpu_moe_layers": len(gpu_moe_set),
+        "cpu_moe_layers": len(moe_layer_ids) - len(gpu_moe_set),
         "total_moe_layers": len(moe_layer_ids),
         "int4_cache_enabled": cache_enabled,
         "loaded_from_int4_cache": cache_hit,

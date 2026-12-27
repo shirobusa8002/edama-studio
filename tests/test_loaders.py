@@ -26,8 +26,9 @@ PLACEMENTS = {
     "ram": {"compute_device": "cuda:0", "vram_budget_gib": 0.0},
     "gpu": {"compute_device": "cuda:0", "vram_budget_gib": 0.9},
     "mps": {"compute_device": "mps"},
+    "mps_ram": {"compute_device": "mps", "vram_budget_gib": 0.0},
 }
-PLACEMENT = pytest.mark.parametrize("place", ["cpu", pytest.param("ram", marks=needs_gpu), pytest.param("gpu", marks=needs_gpu), pytest.param("mps", marks=needs_mps)])
+PLACEMENT = pytest.mark.parametrize("place", ["cpu", pytest.param("ram", marks=needs_gpu), pytest.param("gpu", marks=needs_gpu), pytest.param("mps", marks=needs_mps), pytest.param("mps_ram", marks=needs_mps)])
 MOE_LAYER = 1
 
 
@@ -39,7 +40,7 @@ def _tiny_model() -> NemotronHForCausalLM:
 def _experts_of(model, place: str):
     experts = model.model.layers[MOE_LAYER].mixer.experts
     codes = experts.matrices()[0]
-    assert (codes.device.type, codes.is_pinned()) == {"cpu": ("cpu", False), "ram": ("cpu", True), "gpu": ("cuda", False), "mps": ("cpu", False)}[place]
+    assert (codes.device.type, codes.is_pinned()) == {"cpu": ("cpu", False), "ram": ("cpu", True), "gpu": ("cuda", False), "mps": ("mps", False), "mps_ram": ("cpu", False)}[place]
     return experts
 
 
