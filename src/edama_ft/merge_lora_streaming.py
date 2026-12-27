@@ -165,18 +165,17 @@ def merge_loras_streaming(
             for key in f.keys():
                 tensor = f.get_tensor(key)
                 if key in deltas_by_key:
-                    base_fp32 = tensor.to(device=compute_device, dtype=torch.float32)
-                    total_delta = torch.zeros_like(base_fp32)
-                    for d in deltas_by_key[key]:
-                        a = d.a.to(device=compute_device, dtype=torch.float32)
-                        b = d.b.to(device=compute_device, dtype=torch.float32)
-                        total_delta.add_(torch.matmul(b, a), alpha=d.scale)
-                    merged = (base_fp32 + total_delta).to(dtype=tensor.dtype).cpu().contiguous()
-                    delta_norms[key] = float(torch.linalg.norm(total_delta).item())
-                    tensors[key] = merged
+                    deltas = deltas_by_key[key]
+                    a = torch.cat([d.a.to(device=compute_device, dtype=torch.float32) for d in deltas])
+                    b = torch.cat([d.b.to(device=compute_device, dtype=torch.float32) * d.scale for d in deltas], dim=1)
+                    merged = tensor.to(device=compute_device, dtype=torch.float32, copy=True).addmm_(b, a)
+                    tensors[key] = merged.to(dtype=tensor.dtype).cpu().contiguous()
+                    # The norm of B @ A follows from the two small Gram matrices, so the full delta is never built.
+                    gram = (b.T @ b).double() * (a @ a.T).double()
+                    delta_norms[key] = float(gram.sum().clamp_min(0.0).sqrt().item())
                     modified_keys.append(key)
                     shard_modified += 1
-                    del base_fp32, total_delta
+                    del merged
                 else:
                     tensors[key] = tensor
         save_file(tensors, str(dst_shard), metadata={"format": "pt"})
