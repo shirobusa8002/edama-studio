@@ -37,6 +37,7 @@ from edama_studio.cpu_moe import install_hybrid_cpu_moe_patches, remove_hybrid_c
 from edama_studio.fast_decode import invalidate_static_runner
 from edama_studio.kv_cache import HybridPrefixCache, KVCacheConfig
 from edama_studio.presets import get_preset
+from edama_studio.downloads import DownloadManager
 
 
 # An 8k token prompt needs about 1.1 GiB above the loaded weights, KV cache included.
@@ -101,6 +102,7 @@ class RuntimeManager:
 
         self._lock = threading.RLock()
         self._gen_lock = threading.Lock()
+        self.downloads = DownloadManager()
         self.abort_event = threading.Event()
 
         self.state = RuntimeState.UNLOADED

@@ -5,6 +5,10 @@ import sys
 
 def main() -> int:
     multiprocessing.freeze_support()
+    if len(sys.argv) > 1 and sys.argv[1] == "--download-worker":
+        del sys.argv[1]
+        from edama_studio.download_worker import main as download
+        return download()
     if len(sys.argv) > 1 and sys.argv[1] == "--train-lora":
         del sys.argv[1]
         from edama_ft.train_lora import main as train

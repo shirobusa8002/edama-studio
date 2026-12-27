@@ -148,7 +148,7 @@ macOS 14 以降の Apple Silicon では、PyTorch の MPS を使って非 Expert
 
 ##### Mac アプリ
 
-macOS 14.4 以降の Apple Silicon では、Finder から起動できる `Edama Studio.app` をビルドできます。アプリ内に Python、PyTorch、CPU カーネル、Core ML を含むため、ビルド済みアプリの利用時に Python やコンパイラを別途インストールする必要はありません。モデルの重みは含まれず、画面でモデルを選択したときにダウンロードされます。
+macOS 14.4 以降の Apple Silicon では、Finder から起動できる `Edama Studio.app` をビルドできます。アプリ内に Python、PyTorch、CPU カーネル、Core ML を含むため、ビルド済みアプリの利用時に Python やコンパイラを別途インストールする必要はありません。モデルの重みは含まれません。
 
 ```bash
 python3 -m venv .venv
@@ -163,7 +163,9 @@ open 'dist/Edama Studio.app'
 ビルド環境で `.venv/bin/python macos/smoke_test.py 'dist/Edama Studio.app'` を実行すると、小型の検証用モデルを一時生成し、アプリ内エンジンでの読み込みと生成を確認できます。`--ane` を追加すると Core ML 経路、`--training` を追加すると Looped LoRA 学習も検査します。それぞれ別に実行してください。モデルのダウンロードは行いません。
 
 - キャラクターデータや学習結果は `~/Library/Application Support/Edama Studio/Work/`、エンジンログは `~/Library/Logs/Edama Studio/engine.log` に保存します。アプリ内のメニューからログを開けます。
-- アプリを終了すると内部サーバーと実行中の学習ジョブも終了します。OpenAI 互換 API のポートは起動ごとに自動選択され、画面の「エンジン設定・OpenAI API」に表示されます。サーバーはこのMacのループバックアドレスだけで待ち受け、ブラウザからのアクセスは `localhost` / `127.0.0.1` / `::1` のオリジンに限ります。
+- 「エンジン設定・OpenAI API」でモデルを選び、「モデルをダウンロード」を押すと、読み込み前に取得できます。進捗、必要な容量、保存先を表示します。中止やアプリの終了後も、取得済みファイルは再実行時に再利用されます。通常の Hugging Face キャッシュ（既定では `~/.cache/huggingface/hub/`）を使い、既にあるモデルも再利用します。読み込み時に未取得ファイルを自動取得する従来の使い方もできます。
+- GGUF リポジトリでは形式とサイズを確認して一つのファイルを選びます。ダウンロード後に表示されるファイルパスを llama.cpp などの外部ランタイムで使用してください。内蔵エンジンでは GGUF を直接読み込みません。
+- アプリを終了すると内部サーバーと実行中の学習・ダウンロードジョブも終了します。OpenAI 互換 API のポートは起動ごとに自動選択され、画面の「エンジン設定・OpenAI API」に表示されます。サーバーはこのMacのループバックアドレスだけで待ち受け、ブラウザからのアクセスは `localhost` / `127.0.0.1` / `::1` のオリジンに限ります。
 - ANE を使う場合は、画面の「Apple Neural Engine を使用」を選んでモデルを読み込みます。Core ML はアプリに同梱されています。
 
 ##### コマンドライン

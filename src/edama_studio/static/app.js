@@ -261,6 +261,7 @@
       `;
       btn.addEventListener("click", () => {
         $("eng-model-id").value = p.hf_repo_id;
+        $("download-gguf").classList.add("hidden");
         renderPresets();
       });
       grid.appendChild(btn);
@@ -570,6 +571,86 @@
     renderCharacters(charData.characters);
     await refreshStatus();
     setInterval(refreshStatus, 4000);
+    let downloadBusy = false;
+    let selectedRepo = "";
+    function bytes(n) {
+      return n == null ? "不明" : `${(n / (1024 ** 3)).toFixed(2)} GiB`;
+    }
+    async function refreshDownload() {
+      if (downloadBusy) return;
+      try {
+        const job = await apiJson("/api/downloads");
+        const active = ["starting", "downloading", "cancelling"].includes(job.status);
+        $("btn-download").disabled = active || downloadBusy;
+        $("btn-download-file").disabled = active || downloadBusy;
+        $("btn-download-cancel").classList.toggle("hidden", !active);
+        $("btn-download-cancel").disabled = job.status === "cancelling";
+        const progress = $("download-progress");
+        progress.classList.toggle("hidden", !active);
+        if (active && job.bytes_total && job.bytes_done != null) {
+          progress.max = job.bytes_total;
+          progress.value = Math.min(job.bytes_done, job.bytes_total);
+        } else if (active && job.total_files && job.files_done != null) {
+          progress.max = job.total_files;
+          progress.value = Math.min(job.files_done, job.total_files);
+        } else {
+          progress.removeAttribute("value");
+        }
+        const messages = {
+          idle: "", starting: "モデル情報を確認しています…", cancelling: "中止しています…",
+          cancelled: "中止しました。再度ダウンロードすると、取得済みファイルを再利用します。",
+          failed: `エラー: ${job.error || "ダウンロードに失敗しました。"}`,
+          completed: `ダウンロード完了: ${job.path || ""}${job.filename ? "（外部ランタイムで使用）" : ""}`,
+          downloading: `ダウンロード中: ${job.repo} / ${job.files_done || 0} / ${job.total_files || "?"} ファイル${job.bytes_total ? `（${bytes(job.bytes_done)} / ${bytes(job.bytes_total)}）` : ""}。全体 ${bytes(job.total_bytes)}、取得予定 ${bytes(job.remaining_bytes)}、空き ${bytes(job.free_bytes)}`,
+        };
+        $("download-status").textContent = messages[job.status] || "";
+      } catch (_) { /* Retry on the next poll. */ }
+    }
+    async function startDownload(repo, filename = null) {
+      await apiJson("/api/downloads/start", { method: "POST", body: JSON.stringify({ model_id: repo, filename }) });
+      $("download-gguf").classList.add("hidden");
+    }
+    $("eng-model-id").addEventListener("input", () => $("download-gguf").classList.add("hidden"));
+    $("btn-download").addEventListener("click", async () => {
+      const repo = $("eng-model-id").value.trim();
+      downloadBusy = true;
+      $("btn-download").disabled = true;
+      $("download-status").textContent = "モデル情報を確認しています…";
+      try {
+        const result = await apiJson("/api/downloads/files", { method: "POST", body: JSON.stringify({ model_id: repo }) });
+        if ($("eng-model-id").value.trim() !== repo) {
+          showToast("モデルが変更されたため、もう一度ダウンロードを選択してください。");
+          return;
+        }
+        if (result.files.length) {
+          selectedRepo = result.repo;
+          const select = $("download-file");
+          select.replaceChildren();
+          for (const file of result.files) {
+            const option = document.createElement("option");
+            option.value = file.name;
+            option.textContent = `${file.name} (${bytes(file.size)})`;
+            select.appendChild(option);
+          }
+          $("download-gguf").classList.remove("hidden");
+        } else {
+          await startDownload(repo);
+        }
+      } catch (err) { showToast(`ダウンロードエラー: ${err.message}`, 6000); }
+      finally { downloadBusy = false; await refreshDownload(); }
+    });
+    $("btn-download-file").addEventListener("click", async () => {
+      downloadBusy = true;
+      try { await startDownload(selectedRepo, $("download-file").value); }
+      catch (err) { showToast(`ダウンロードエラー: ${err.message}`, 6000); }
+      finally { downloadBusy = false; await refreshDownload(); }
+    });
+    $("btn-download-cancel").addEventListener("click", async () => {
+      try { await apiJson("/api/downloads/cancel", { method: "POST", body: "{}" }); await refreshDownload(); }
+      catch (err) { showToast(`中止エラー: ${err.message}`, 6000); }
+    });
+    await refreshDownload();
+    setInterval(refreshDownload, 1500);
 
     $("btn-novel-plan").addEventListener("click", runNovelPlan);
     $("btn-novel-write-plot").addEventListener("click", () => runNovelWrite({ usePlot: true }));

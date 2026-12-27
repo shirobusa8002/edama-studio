@@ -272,6 +272,21 @@
             </div>
           </div>
 
+          <div class="mt-md">
+            <div class="row-gap">
+              <button id="btn-download" class="btn btn-ghost" type="button">モデルをダウンロード</button>
+              <button id="btn-download-cancel" class="btn btn-ghost hidden" type="button">ダウンロードを中止</button>
+            </div>
+            <p class="hint">Hugging Face のキャッシュに保存します。中止後も取得済みファイルを再利用できます。GGUF は外部ランタイム用です。</p>
+            <div id="download-gguf" class="hidden">
+              <label class="label" for="download-file">ダウンロードする GGUF ファイル</label>
+              <select id="download-file"></select>
+              <button id="btn-download-file" class="btn btn-ghost mt-sm" type="button">選択したファイルをダウンロード</button>
+            </div>
+            <progress id="download-progress" class="hidden" aria-label="モデルのダウンロード進捗"></progress>
+            <p id="download-status" class="hint" aria-live="polite"></p>
+          </div>
+
           <div class="grid-3 mt-sm">
             <div>
               <label class="label" for="eng-lora">初期 LoRA パス（任意）</label>

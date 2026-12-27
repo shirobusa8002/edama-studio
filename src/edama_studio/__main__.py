@@ -98,6 +98,7 @@ def main() -> int:
         print("\n[edama-studio] shutting down.", flush=True)
     finally:
         server.server_close()
+        manager.downloads.shutdown()
         manager.unload_model()
     return 0
 

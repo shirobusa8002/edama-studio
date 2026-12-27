@@ -64,6 +64,7 @@ def main() -> int:
         server.serve_forever()
     finally:
         server.server_close()
+        manager.downloads.shutdown()
         manager.abort_event.set()
         if manager._gen_lock.acquire(timeout=10):
             try:

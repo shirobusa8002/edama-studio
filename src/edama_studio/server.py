@@ -232,6 +232,9 @@ def create_studio_server(
             if path == "/api/presets":
                 self._send_json(HTTPStatus.OK, list_presets_payload())
                 return
+            if path == "/api/downloads":
+                self._send_json(HTTPStatus.OK, manager.downloads.status())
+                return
             if path == "/api/characters":
                 self._send_json(HTTPStatus.OK, {"characters": manager.list_characters()})
                 return
@@ -282,6 +285,29 @@ def create_studio_server(
                 return
 
             try:
+                if path == "/api/downloads/files":
+                    from edama_studio.downloads import list_gguf
+                    try:
+                        result = list_gguf(str(body.get("model_id", "")))
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                        return
+                    self._send_json(HTTPStatus.OK, result)
+                    return
+                if path == "/api/downloads/start":
+                    try:
+                        result = manager.downloads.start(str(body.get("model_id", "")), body.get("filename"))
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                        return
+                    except RuntimeError as exc:
+                        self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                        return
+                    self._send_json(HTTPStatus.OK, result)
+                    return
+                if path == "/api/downloads/cancel":
+                    self._send_json(HTTPStatus.OK, manager.downloads.cancel())
+                    return
                 if path == "/api/abort":
                     manager.abort_event.set()
                     self._send_json(HTTPStatus.OK, {"aborted": True})
