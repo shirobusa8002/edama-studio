@@ -78,6 +78,7 @@ class CompactionResult:
 @dataclass(frozen=True)
 class EpochAnchor:
     evicted_count: int
+    evicted_hash: str
     frozen_digest: str
     max_input_tokens: int
     mode: CompactionMode
@@ -100,6 +101,11 @@ class EpochAnchorStore:
         h.update(b"\x00")
         h.update(first_user.encode("utf-8"))
         return h.hexdigest()
+
+    @staticmethod
+    def hash_turns(turns: Sequence[ChatTurn]) -> str:
+        """Identify the turns a digest was made from. Conversations that open alike share a key, so the key is not enough."""
+        return hashlib.sha256("\x00".join(f"{t.role}\x01{t.content}" for t in turns).encode("utf-8")).hexdigest()
 
     def get(self, key: str) -> EpochAnchor | None:
         with self._lock:
@@ -556,6 +562,7 @@ def compact_rp_turns(
             and anchor.max_input_tokens == limit
             and anchor.mode == mode
             and 0 < anchor.evicted_count < len(history)
+            and anchor.evicted_hash == EpochAnchorStore.hash_turns(history[: anchor.evicted_count])
         ):
             reused_kept = list(history[anchor.evicted_count :])
             reused_dig = anchor.frozen_digest if mode == "extractive" else ""
@@ -644,6 +651,7 @@ def compact_rp_turns(
             conv_key,
             EpochAnchor(
                 evicted_count=len(evicted),
+                evicted_hash=EpochAnchorStore.hash_turns(evicted),
                 frozen_digest=digest_text if mode == "extractive" else "",
                 max_input_tokens=limit,
                 mode=mode,

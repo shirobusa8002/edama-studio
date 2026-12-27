@@ -271,3 +271,18 @@ def test_heuristic_estimator_and_epoch_store_lru() -> None:
     assert r2.stats.evicted_turns == r1.stats.evicted_turns
     assert len(HeuristicTokenEstimator().encode("こんばんは <|im_start|>assistant\n")) >= 6
 
+
+def test_conversations_that_open_alike_do_not_share_a_digest() -> None:
+    def conversation(item: str) -> list[dict[str, str]]:
+        msgs = [{"role": "system", "content": "あなたは古書店の店主です。"}, {"role": "user", "content": "こんにちは。"}]
+        for i in range(60):
+            msgs.append({"role": "assistant", "content": f"{item}は必ずお返しします。約束です。{i}冊目の本も棚に戻しました。"})
+            msgs.append({"role": "user", "content": f"雨の夜だね。{i}番目の話をしよう。"})
+        return msgs
+
+    store = EpochAnchorStore()
+    first = compact_rp_turns(conversation("銀の懐中時計"), None, max_input_tokens=2048, epoch_store=store)
+    second = compact_rp_turns(conversation("青い羅針盤"), None, max_input_tokens=2048, epoch_store=store)
+    assert "懐中時計" in first.digest_text and first.stats.compacted
+    assert not second.stats.epoch_reused
+    assert "羅針盤" in second.digest_text and "懐中時計" not in second.turns[0].content
