@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "edama-studio"
-version = "0.1.0"
+version = "0.2.0"
 description = "Hybrid GPU + CPU-SIMD MoE inference engine, OpenAI-compatible server, and Japanese novel & character roleplay studio with Looped LoRA and EngramEdit support for edama-petit-0.1-31b-a3b."
 readme = "README.md"
 license = { text = "Apache-2.0" }

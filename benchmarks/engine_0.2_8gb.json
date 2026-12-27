@@ -1,0 +1,401 @@
+{
+ "conditions": {
+  "model": "roleplay-ja-ternary with the bundled Engram, loaded from a RAM disk",
+  "limits": "one GPU, PyTorch capped at 8.0 GiB, --vram-budget-gib 7.3",
+  "machine": "Ryzen 9 7950X3D, RTX PRO 6000 Blackwell, WSL2, other programs running",
+  "order": "0.1 and 0.2 alternate, three runs each"
+ },
+ "mean_nll_of_3155_japanese_tokens": {
+  "engine_0.1": [
+   1.8841,
+   1.8859
+  ],
+  "engine_0.2": [
+   1.8847,
+   1.8846
+  ]
+ },
+ "decode_step_ms_median_measured_again": {
+  "engine_0.1": [
+   210.8,
+   219.6
+  ],
+  "engine_0.2": [
+   121.7
+  ]
+ },
+ "engine_0.1": [
+  {
+   "load": {
+    "seconds": 68.7,
+    "ram_gib": 12.28
+   },
+   "first_reply": {
+    "prompt_tokens": 67,
+    "new_prompt_tokens": 63,
+    "first_text_s": 16.251,
+    "peak_reserved_gib": 5.47
+   },
+   "short_prompt": {
+    "prompt_tokens": 67,
+    "new_prompt_tokens": 63,
+    "first_text_s": 5.057,
+    "peak_reserved_gib": 5.47,
+    "decode_tok_per_s": 3.26
+   },
+   "decode": {
+    "prompt_tokens": 65,
+    "new_prompt_tokens": 63,
+    "first_text_s": 5.086,
+    "peak_reserved_gib": 5.47,
+    "decode_tok_per_s": 3.14
+   },
+   "long_prompt": {
+    "prompt_tokens": 1267,
+    "new_prompt_tokens": 1263,
+    "first_text_s": 71.835,
+    "peak_reserved_gib": 5.48,
+    "decode_tok_per_s": 3.77
+   },
+   "next_turn": {
+    "prompt_tokens": 1304,
+    "new_prompt_tokens": 37,
+    "first_text_s": 2.297,
+    "peak_reserved_gib": 5.48,
+    "decode_tok_per_s": 5.28
+   },
+   "retry": {
+    "prompt_tokens": 1304,
+    "new_prompt_tokens": 0,
+    "first_text_s": 0.45,
+    "peak_reserved_gib": 5.48,
+    "decode_tok_per_s": 4.77
+   },
+   "engine": {
+    "backend": "cpp17+avx2+fma+multithread",
+    "gpu_moe_layers": 4,
+    "cpu_moe_layers": 19,
+    "max_cpu_batch_tokens": 16
+   },
+   "texts": {
+    "first_reply": "雨の夜は、古い本の匂いが特に深く感じられるわ。",
+    "short_prompt": "雨の夜は、古い本の匂いが特に深くなる気がします。温かい紅茶でもいかがですか？",
+    "decode": "北の灯台には、灯りが消える夜にだけ現れるという伝説があります。",
+    "long_prompt": "鍵は帳場の右の引き出しです。金曜の夜までにお返しくださいね。",
+    "next_turn": "老いた灯台守のガレスさんは少し耳が遠いので、大きな声で話しかけてくださいね。",
+    "retry": "老いた灯台守のガレスさんは少し耳が遠いので、大きな声で話しかけてくださいね。"
+   }
+  },
+  {
+   "load": {
+    "seconds": 52.4,
+    "ram_gib": 12.6
+   },
+   "first_reply": {
+    "prompt_tokens": 67,
+    "new_prompt_tokens": 63,
+    "first_text_s": 13.946,
+    "peak_reserved_gib": 5.47,
+    "decode_tok_per_s": 4.54
+   },
+   "short_prompt": {
+    "prompt_tokens": 67,
+    "new_prompt_tokens": 63,
+    "first_text_s": 4.728,
+    "peak_reserved_gib": 5.47,
+    "decode_tok_per_s": 4.2
+   },
+   "decode": {
+    "prompt_tokens": 65,
+    "new_prompt_tokens": 63,
+    "first_text_s": 4.593,
+    "peak_reserved_gib": 5.47,
+    "decode_tok_per_s": 4.35
+   },
+   "long_prompt": {
+    "prompt_tokens": 1267,
+    "new_prompt_tokens": 1263,
+    "first_text_s": 89.403,
+    "peak_reserved_gib": 5.48,
+    "decode_tok_per_s": 5.46
+   },
+   "next_turn": {
+    "prompt_tokens": 1304,
+    "new_prompt_tokens": 37,
+    "first_text_s": 3.965,
+    "peak_reserved_gib": 5.48,
+    "decode_tok_per_s": 4.97
+   },
+   "retry": {
+    "prompt_tokens": 1304,
+    "new_prompt_tokens": 0,
+    "first_text_s": 0.516,
+    "peak_reserved_gib": 5.48,
+    "decode_tok_per_s": 5.34
+   },
+   "engine": {
+    "backend": "cpp17+avx2+fma+multithread",
+    "gpu_moe_layers": 4,
+    "cpu_moe_layers": 19,
+    "max_cpu_batch_tokens": 16
+   },
+   "texts": {
+    "first_reply": "雨の夜は、古い本の匂いが特に深くなる気がします。温かい紅茶でもいかがですか？",
+    "short_prompt": "雨の夜は、古い本の匂いが特に深くなる気がします。温かい紅茶でもいかがですか？",
+    "decode": "北の灯台には、灯りが消える夜に、海の底から声が聞こえるという言い伝えがあります。",
+    "long_prompt": "鍵は帳場の右の引き出しです。金曜の夜までにお返しくださいね。",
+    "next_turn": "老いた灯台守のガレスさんは少し耳が遠いので、大きな声で話しかけてくださいね。",
+    "retry": "老いた灯台守のガレスさんは少し耳が遠いので、大きな声で話しかけてくださいね。"
+   }
+  },
+  {
+   "load": {
+    "seconds": 47.2,
+    "ram_gib": 12.4
+   },
+   "first_reply": {
+    "prompt_tokens": 67,
+    "new_prompt_tokens": 63,
+    "first_text_s": 18.363,
+    "peak_reserved_gib": 5.47
+   },
+   "short_prompt": {
+    "prompt_tokens": 67,
+    "new_prompt_tokens": 63,
+    "first_text_s": 6.384,
+    "peak_reserved_gib": 5.47,
+    "decode_tok_per_s": 2.32
+   },
+   "decode": {
+    "prompt_tokens": 65,
+    "new_prompt_tokens": 63,
+    "first_text_s": 7.166,
+    "peak_reserved_gib": 5.47,
+    "decode_tok_per_s": 3.32
+   },
+   "long_prompt": {
+    "prompt_tokens": 1267,
+    "new_prompt_tokens": 1263,
+    "first_text_s": 79.371,
+    "peak_reserved_gib": 5.48,
+    "decode_tok_per_s": 2.18
+   },
+   "next_turn": {
+    "prompt_tokens": 1304,
+    "new_prompt_tokens": 37,
+    "first_text_s": 3.211,
+    "peak_reserved_gib": 5.48,
+    "decode_tok_per_s": 3.59
+   },
+   "retry": {
+    "prompt_tokens": 1304,
+    "new_prompt_tokens": 0,
+    "first_text_s": 0.398,
+    "peak_reserved_gib": 5.48,
+    "decode_tok_per_s": 4.88
+   },
+   "engine": {
+    "backend": "cpp17+avx2+fma+multithread",
+    "gpu_moe_layers": 4,
+    "cpu_moe_layers": 19,
+    "max_cpu_batch_tokens": 16
+   },
+   "texts": {
+    "first_reply": "雨の夜は、古い本の匂いが特に深く感じられるわ。",
+    "short_prompt": "雨の夜は、本を読むのにぴったりですね。温かい紅茶でもいかがですか？",
+    "decode": "北の灯台には、毎晩、海の底から声が聞こえるという。その声は、かつて灯台に灯をともした船乗りたちの歌声だという。",
+    "long_prompt": "鍵は帳場の右の引き出しです。金曜の夜までにお返しくださいね。",
+    "next_turn": "老いた灯台守のガレスさんは少し耳が遠いので、大きな声で話しかけてくださいね。",
+    "retry": "老いた灯台守のガレスさんは少し耳が遠いので、大きな声で話しかけてくださいね。"
+   }
+  }
+ ],
+ "engine_0.2": [
+  {
+   "load": {
+    "seconds": 30.9,
+    "ram_gib": 7.33
+   },
+   "first_reply": {
+    "prompt_tokens": 67,
+    "new_prompt_tokens": 63,
+    "first_text_s": 1.205,
+    "peak_reserved_gib": 6.24,
+    "decode_tok_per_s": 6.93
+   },
+   "short_prompt": {
+    "prompt_tokens": 67,
+    "new_prompt_tokens": 63,
+    "first_text_s": 1.472,
+    "peak_reserved_gib": 6.24,
+    "decode_tok_per_s": 7.28
+   },
+   "decode": {
+    "prompt_tokens": 65,
+    "new_prompt_tokens": 63,
+    "first_text_s": 1.084,
+    "peak_reserved_gib": 6.24,
+    "decode_tok_per_s": 7.59
+   },
+   "long_prompt": {
+    "prompt_tokens": 1267,
+    "new_prompt_tokens": 1263,
+    "first_text_s": 1.525,
+    "peak_reserved_gib": 6.29,
+    "decode_tok_per_s": 7.65
+   },
+   "next_turn": {
+    "prompt_tokens": 1304,
+    "new_prompt_tokens": 37,
+    "first_text_s": 1.105,
+    "peak_reserved_gib": 6.3,
+    "decode_tok_per_s": 8.37
+   },
+   "retry": {
+    "prompt_tokens": 1304,
+    "new_prompt_tokens": 0,
+    "first_text_s": 0.23,
+    "peak_reserved_gib": 6.3,
+    "decode_tok_per_s": 9.14
+   },
+   "engine": {
+    "backend": "cpp17+avx2+fma+multithread",
+    "gpu_moe_layers": 7,
+    "cpu_moe_layers": 16,
+    "max_cpu_batch_tokens": 111
+   },
+   "texts": {
+    "first_reply": "雨の夜は、古い本の匂いが特に深くなる気がします。温かい紅茶でもいかがですか？",
+    "short_prompt": "雨の夜は、古い本の匂いが特に深くなる気がします。温かい紅茶でもいかがですか？",
+    "decode": "北の灯台には、灯りが消える夜に、海の底から声が聞こえるという言い伝えがあります。",
+    "long_prompt": "鍵は帳場の右の引き出しです。金曜の夜までにお返しくださいね。",
+    "next_turn": "老いた灯台守のガレスさんは少し耳が遠いので、大きな声で話しかけてくださいね。",
+    "retry": "老いた灯台守のガレスさんは少し耳が遠いので、大きな声で話しかけてくださいね。"
+   }
+  },
+  {
+   "load": {
+    "seconds": 27.1,
+    "ram_gib": 7.41
+   },
+   "first_reply": {
+    "prompt_tokens": 67,
+    "new_prompt_tokens": 63,
+    "first_text_s": 1.561,
+    "peak_reserved_gib": 6.24,
+    "decode_tok_per_s": 6.71
+   },
+   "short_prompt": {
+    "prompt_tokens": 67,
+    "new_prompt_tokens": 63,
+    "first_text_s": 1.115,
+    "peak_reserved_gib": 6.24,
+    "decode_tok_per_s": 9.65
+   },
+   "decode": {
+    "prompt_tokens": 65,
+    "new_prompt_tokens": 63,
+    "first_text_s": 0.932,
+    "peak_reserved_gib": 6.24,
+    "decode_tok_per_s": 8.57
+   },
+   "long_prompt": {
+    "prompt_tokens": 1267,
+    "new_prompt_tokens": 1263,
+    "first_text_s": 1.496,
+    "peak_reserved_gib": 6.29,
+    "decode_tok_per_s": 7.34
+   },
+   "next_turn": {
+    "prompt_tokens": 1304,
+    "new_prompt_tokens": 37,
+    "first_text_s": 1.182,
+    "peak_reserved_gib": 6.3,
+    "decode_tok_per_s": 8.21
+   },
+   "retry": {
+    "prompt_tokens": 1304,
+    "new_prompt_tokens": 0,
+    "first_text_s": 0.279,
+    "peak_reserved_gib": 6.3,
+    "decode_tok_per_s": 7.24
+   },
+   "engine": {
+    "backend": "cpp17+avx2+fma+multithread",
+    "gpu_moe_layers": 7,
+    "cpu_moe_layers": 16,
+    "max_cpu_batch_tokens": 76
+   },
+   "texts": {
+    "first_reply": "雨の夜は、古い本の匂いが特に深くなる気がします。温かい紅茶でもいかがですか？",
+    "short_prompt": "雨の夜は、古い本の匂いが特に深くなる気がします。温かい紅茶でもいかがですか？",
+    "decode": "北の灯台には、灯りが消える夜に、海の底から声が聞こえるという言い伝えがあります。",
+    "long_prompt": "鍵は帳場の右の引き出しです。金曜の夜までにお返しくださいね。",
+    "next_turn": "老いた灯台守のガレスさんは少し耳が遠いので、大きな声で話しかけてくださいね。",
+    "retry": "老いた灯台守のガレスさんは少し耳が遠いので、大きな声で話しかけてくださいね。"
+   }
+  },
+  {
+   "load": {
+    "seconds": 22.9,
+    "ram_gib": 7.49
+   },
+   "first_reply": {
+    "prompt_tokens": 67,
+    "new_prompt_tokens": 63,
+    "first_text_s": 1.002,
+    "peak_reserved_gib": 6.24,
+    "decode_tok_per_s": 9.75
+   },
+   "short_prompt": {
+    "prompt_tokens": 67,
+    "new_prompt_tokens": 63,
+    "first_text_s": 0.897,
+    "peak_reserved_gib": 6.24,
+    "decode_tok_per_s": 8.7
+   },
+   "decode": {
+    "prompt_tokens": 65,
+    "new_prompt_tokens": 63,
+    "first_text_s": 0.791,
+    "peak_reserved_gib": 6.24,
+    "decode_tok_per_s": 9.85
+   },
+   "long_prompt": {
+    "prompt_tokens": 1267,
+    "new_prompt_tokens": 1263,
+    "first_text_s": 1.178,
+    "peak_reserved_gib": 6.29,
+    "decode_tok_per_s": 10.77
+   },
+   "next_turn": {
+    "prompt_tokens": 1304,
+    "new_prompt_tokens": 37,
+    "first_text_s": 0.744,
+    "peak_reserved_gib": 6.3,
+    "decode_tok_per_s": 10.36
+   },
+   "retry": {
+    "prompt_tokens": 1304,
+    "new_prompt_tokens": 0,
+    "first_text_s": 0.227,
+    "peak_reserved_gib": 6.3,
+    "decode_tok_per_s": 10.15
+   },
+   "engine": {
+    "backend": "cpp17+avx2+fma+multithread",
+    "gpu_moe_layers": 7,
+    "cpu_moe_layers": 16,
+    "max_cpu_batch_tokens": 94
+   },
+   "texts": {
+    "first_reply": "雨の夜は、古い本の匂いが特に深くなる気がします。温かい紅茶でもいかがですか？",
+    "short_prompt": "雨の夜は、古い本の匂いが特に深くなる気がします。温かい紅茶でもいかがですか？",
+    "decode": "北の灯台には、灯りが消える夜に、海の底から声が聞こえるという言い伝えがあります。",
+    "long_prompt": "鍵は帳場の右の引き出しです。金曜の夜までにお返しくださいね。",
+    "next_turn": "老いた灯台守のガレスさんは少し耳が遠いので、大きな声で話しかけてくださいね。",
+    "retry": "老いた灯台守のガレスさんは少し耳が遠いので、大きな声で話しかけてくださいね。"
+   }
+  }
+ ]
+}

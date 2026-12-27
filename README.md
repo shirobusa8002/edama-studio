@@ -14,34 +14,52 @@
 
 - 常時計算する非 Expert 層（Mamba-2 SSM・Attention・Shared Expert・埋め込み層）は、BF16 フル精度でも実測 **`3.46 GiB`** です。
 - 52 層の大半が定数状態の Mamba-2 層（23 層）であり、Full Attention は 6 層だけのため、文脈を伸ばしても KV キャッシュが増えにくい構造です。
-- 1 トークンごとに発火する Expert は 128 個中 6 個だけです。オフロードした MoE 層は CPU RAM 上に置いたまま **C++17（OpenMP + AVX2/FMA）** または **Rust（常駐スレッドプール）** のネイティブ SIMD カーネルで直接計算し、GPU へは隠れ状態ベクトル（`2688` 次元・約 `5.4 KB`）だけを戻します。
+- 1 トークンごとに発火する Expert は 128 個中 6 個だけです。オフロードした MoE 層の重みは CPU RAM に置いたままにします。
+- 生成中や短い入力では、**C++17** または **Rust** の AVX2/FMA カーネルが経路選択と Expert の計算を CPU で行い、GPU とは隠れ状態だけをやり取りします。
+- 長い入力では、使う Expert の重みだけをピン留めメモリから GPU へ送り、GPU でまとめて計算します。どちらが速いかの境目は PC によって違うため、起動時に測って決めます。
 
 ```mermaid
 flowchart LR
   U["Web Studio / SillyTavern"] -->|"HTTP / SSE (/api/*, /v1/chat/completions)"| S["Edama Studio Server (stdlib)"]
   S --> R["RuntimeManager (hot-swap LoRA & Engram)"]
-  R --> G["Single GPU (3.46 GiB BF16 + 4 MoE layers + Looped LoRA)"]
-  G -->|"5.4 KB hidden / token"| C["Native CPU-SIMD MoE (19 offloaded layers, 0 B temp VRAM)"]
-  C -->|"5.4 KB delta / token"| G
-  G <-->|"Layer 2 & 16 hooks"| E["EdamaEngramSidecar (560 MB pinned CPU RAM)"]
+  R --> G["Single GPU (3.46 GiB BF16 + 7 MoE layers + Looped LoRA)"]
+  G -->|"hidden states"| C["Native CPU-SIMD MoE (16 offloaded layers)"]
+  C -->|"MoE output, or active experts for long prompts"| G
+  G <-->|"Layer 2 & 16 hooks"| E["EdamaEngramSidecar (535 MB CPU RAM)"]
 ```
 
 ---
 
-## 実測ベンチマーク（8.0 GiB ハード上限・単一 GPU 1）
+## 実測ベンチマーク（8 GiB の GPU を想定）
 
-実機で `torch.cuda.set_per_process_memory_fraction(8.0 / total_gib, 0)` を先頭で適用し、`StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-ternary`（`moe_gpu=4/23`・`moe_cpu_pinned=19/23`、`EdamaEngramSidecar(cpu_offload=True)` 装着、`max_cpu_batch_tokens=1024`）を計測した結果です（ログは [benchmarks/hybrid_8gb_verification.json](benchmarks/hybrid_8gb_verification.json)）。
+0.1 と 0.2 のエンジンを同じ PC で交互に 3 回ずつ動かした中央値です。[`benchmarks/bench_engine.py`](benchmarks/bench_engine.py) で測り、結果は [`benchmarks/engine_0.2_8gb.json`](benchmarks/engine_0.2_8gb.json) に入れています。
 
-- 測定環境は単一 GPU（`NVIDIA RTX PRO 6000 Blackwell Max-Q`, `CUDA_VISIBLE_DEVICES=1`, `8.0 GiB` 上限）、CPU は Ryzen 9 7950X3D（WSL2, `OMP_PROC_BIND=close OMP_PLACES=cores`）、バックエンドは `cpp17+avx2+fma+multithread`（自動既定 8 物理スレッド）、各 1 試行（4 トークンウォームアップ後に 15 トークン生成）です。
+| 測ったもの | 0.1 | 0.2 | 差 |
+| --- | ---: | ---: | ---: |
+| モデル読み込み（重みは RAM ディスク上） | 52.4 秒 | **27.1 秒** | 1.9 倍 |
+| 読み込みで使う RAM | 12.40 GiB | **7.41 GiB** | -4.99 |
+| 起動後いちばん最初の返答が出るまで | 16.25 秒 | **1.21 秒** | 13.5 倍 |
+| 短い入力の返答が出るまで | 5.06 秒 | **1.11 秒** | 4.5 倍 |
+| 長い入力（1,267 トークン）の返答が出るまで | 79.37 秒 | **1.50 秒** | 53.1 倍 |
+| 次のターン（+37 トークン） | 3.21 秒 | **1.10 秒** | 2.9 倍 |
+| 同じターンの再生成 | 0.45 秒 | **0.23 秒** | 2.0 倍 |
+| 生成速度 | 3.3 tok/s | **8.6 tok/s** | 2.6 倍 |
+| ピーク VRAM (Reserved) | 5.48 GiB | **6.29 GiB** | +0.81 |
 
-| 実行方式 | TTFT（初回応答） | 全体速度 (`wall_tok/s`) | デコード速度 (`decode_tok/s`) | ピーク VRAM (Alloc / Reserved) | 出力一致 |
-| --- | ---: | ---: | ---: | ---: | --- |
-| 従来 PyTorch PCIe オフロード | `1.59 s` | `3.83 tok/s` (`3.91 s`) | `6.02 tok/s` | `5.175` / `5.221 GiB` | 基準 |
-| **Native C++17 AVX2/FMA ハイブリッド** | **`0.83 s`** (`1.92×`) | **`9.08 tok/s`** (`2.37×`) | **`16.93 tok/s`** (`2.81×`) | **`5.100`** / **`5.221 GiB`** | 完全一致 |
+- モデルは `roleplay-ja-ternary` と同梱の Engram、設定は `--vram-budget-gib 7.3` です。PyTorch が使える VRAM は `8.0 GiB` に制限しました。
+- PC は Ryzen 9 7950X3D と RTX PRO 6000 Blackwell（単一 GPU、WSL2）です。GPU 自体は 8 GiB 級の製品より速く、CPU は別の作業でほぼ埋まっていました。お使いの PC では値が変わります。
+- 生成速度は CPU の混み具合に左右されます。別に測り直したときの差は 1.7 倍でした。以前ここに載せていた 0.1 の `16.93 tok/s` は、別の GPU で 15 トークンを 1 回だけ測った値なので、表の値とは比べられません。空いた PC では差がもっと小さくなる可能性があります。
+- 長い入力の差は混雑が原因ではありません。0.1 は[以前の記録](benchmarks/kv_compaction_8gb_verification.json)でも、2,665 トークンの最初の読み込みに `66.8 秒` かかっています。
+- 返答は毎回いちばん確率の高い語を選ぶ設定です。6 種類の入力のうち 3 回とも同じ文になったのは、0.1 が 3 種類、0.2 が 6 種類すべてでした。
+- 出力の質は変わりません。3,155 トークンの日本語文書を読ませたときの平均 NLL は、0.1 が `1.8841` と `1.8859`（2 回）、0.2 が `1.8847` と `1.8846` です。
 
-両方式とも同一シードで `'雨の夜、温かいお茶を飲みながら、私は静かに自分を見つめる。'` を完全一致で出力しました。OpenAI 互換 SSE `/v1/chat/completions` も同じプロセス上で `'雨の中で、どうぞ本を見つけてください。'` をストリーミング返却しています。
+### 0.2 で変えたこと
 
-- **律速要因と限界。** 19 層の CPU-MoE 単体マイクロベンチマークでは、デフォルト 32 スレッド（SMT + デュアル CCD 跨ぎ）だと `38.59 ms/層` まで悪化し、物理 8 スレッドで `1.38 ms/層`（CUDA 転送込み `26.2 ms/tok`）、16 スレッドピン留めで `1.42 ms/層` が上限でした。そのため自動既定スレッド数は `(cores / 2).clamp(1, 8)` に固定しています。なお上記速度はハイエンドワークステーションのメモリ帯域と Blackwell 非 Expert 層の値を含むため、一般 PC の DDR4/DDR5 環境ではこれより低くなる点に注意してください。
+- **長い入力の読み込み。** オフロード中でも 1 回に最大 2,048 トークンを処理します。0.1 は 16 トークンずつでした。空き VRAM が少ないときは自動で小さくし、Linux 用の Mamba カーネルが使えない Windows では 1,024 トークンまでにします。
+- **MoE の計算。** 3 値化、INT4、W4A8 の計算を 1 つの実装にまとめ、CPU カーネルも書き直しました。0.1 では同じ入力でも計算結果がわずかに揺れていましたが、同じ起動中なら完全に同じ値になります。
+- **RAM の使用量。** PyTorch のピン留めメモリは大きさを 2 のべき乗へ切り上げるため、343 MiB の層が 575 MiB を占めていました。必要な分だけを確保し、モデルを外したときに返します。
+- **GPU に置く層の数。** 予算の余白を見直し、8 GiB の設定で 4 層から 7 層に増えました。実際の空き VRAM が予算より少ない PC では、空きに合わせて減らします。
+- **起動直後。** GPU カーネルの調整を読み込み中に済ませ、結果を次回も使います。
 
 ---
 
@@ -58,7 +76,9 @@ flowchart LR
 3. **エンジン設定・OpenAI 互換 API（`エンジン設定・OpenAI API`）**
    - 11 種類の `StudioYebisu-ship-it` プリセット（通常版 6 種と低拒否・Uncensored v2 版 5 種）、VRAM バジェット選択（`6 GiB` / `8 GiB` / `12 GiB` / `16 GiB` / `24 GiB` / `自動`）、52 層ハイブリッド配置マップ（`linear_attention` / `full_attention` / `moe` GPU / `moe` CPU-SIMD / Engram Hook）を表示します。
    - `EpochAnchorStore` 自動コンテキスト圧縮、`HybridPrefixCache` ヒット統計、および外部 `llama-server` 向け `--llama-server-url` プロキシ設定を管理できます（`POST /api/compaction`・`POST /api/rp/compact`・`POST /api/kv-cache`・`POST /api/upstream`）。
-   - SillyTavern や OpenWebUI からそのまま接続できる `/v1/models` と `/v1/chat/completions`（`stream: true` SSE・`reasoning_content`・`repetition_penalty` 対応）を提供します。
+   - SillyTavern や OpenWebUI からそのまま接続できる `/v1/models` と `/v1/chat/completions` を提供します。`stream: true` の SSE、`reasoning_content`、`finish_reason` に対応しています。
+   - サンプリングは `temperature`・`top_p`・`top_k`・`min_p`・`repetition_penalty`・`presence_penalty`・`frequency_penalty`・`stop`・`seed` と、言い回しの繰り返しを抑える `dry_multiplier`（`dry_base`・`dry_allowed_length`・`dry_penalty_last_n`）を受け付けます。DRY は「」や改行を対象から外すので、会話文の形は崩れません。
+   - 接続が切れたクライアントの生成は自動で止まり、次の依頼をすぐ受け付けます。
 
 ---
 
@@ -76,14 +96,14 @@ flowchart LR
 ### Epoch-Anchored Hysteresis 圧縮（`src/edama_studio/compaction.py`）
 
 - RP と `/v1/chat/completions` は既定 `4,096` トークン（`--rp-max-context 4096`）、小説続きは既定 `6,144` トークン（`--novel-max-context 6144`）で自動圧縮します。圧縮モードは `--compaction-mode extractive|sliding|off` で選べます。
-- 上限超過時に `target_ratio=0.72` まで古いターンを退避し、`EpochAnchorStore` が要約アンカーを 8 から 12 ターン連続で固定してプレフィックス一致率を維持します。
+- 上限超過時に `target_ratio=0.72` まで古いターンを退避し、`EpochAnchorStore` が要約アンカーを 8 から 12 ターン連続で固定してプレフィックス一致率を維持します。アンカーは退避した本文と照合してから使うので、同じ挨拶で始まる別の会話の要約が混ざることはありません。
 - 履歴途中の `role: "system"` メッセージは `[場面・進行メモ]` へ折り畳みます。過去ターンの `<think>...</think>` ブロックは除去し、OpenAI 配列形式の `content` も正規化します。単一のキャラカードが予算を超えた場合は先頭 `70%` と末尾 `30%` を保持します。
 
 ### 4 スロット Hybrid KV + Mamba-2 + Engram プレフィックスキャッシュ（`src/edama_studio/kv_cache.py`）
 
-- `DynamicCache`（Attention KV 6 層と Mamba-2 23 層の `conv_states` / `recurrent_states`）および `EdamaEngramSidecar` のスライディング履歴を同期した状態で CPU RAM に保持します（`--kv-cache-slots 4`、`--no-kv-cache` で無効化）。
+- `DynamicCache`（Attention KV 6 層と Mamba-2 23 層の `conv_states` / `recurrent_states`）および `EdamaEngramSidecar` の状態を同期したまま CPU RAM に保持します（`--kv-cache-slots 4`、`--no-kv-cache` で無効化）。
 - `--kv-snapshot-int8` を指定すると、CPU へ退避した Attention KV スナップショットをヘッド・トークン単位の対称 INT8 で圧縮します。
-- プロンプトを `<|im_start|>assistant\n` の直後で分割し（`len(prefix) <= len(full_ids) - 1`）、増分トークンだけを分割チャンク（CPU-MoE は `16` トークン、GPU は `512` トークン）でプリフィルします。
+- プロンプトを `<|im_start|>assistant\n` の直後で分割し（`len(prefix) <= len(full_ids) - 1`）、増分トークンだけをプリフィルします。1 回に処理する量は空き VRAM に合わせて `256` から `2,048` トークンの間で決めます。`/api/kv-cache` の `prefill_chunk_tokens` で固定もできます。
 
 ### 外部 `llama.cpp`（`Q8_0.gguf` / `TQ2_0.gguf`）の推奨起動とプロキシ
 
@@ -99,13 +119,9 @@ llama-server -m edama-petit-0.1-31b-a3b-roleplay-ja-Q8_0.gguf -c 4096 --no-conte
 edama-studio --cpu-only --llama-server-url http://127.0.0.1:8080
 ```
 
-### 8.0 GiB ハード上限での実測（圧縮 + `HybridPrefixCache`）
+### 長文ログの圧縮結果
 
-[`benchmarks/kv_compaction_8gb_verification.json`](benchmarks/kv_compaction_8gb_verification.json) に、`edama-petit-0.1-31b-a3b-roleplay-ja-ternary-abliterated`（`moe_gpu=5/23`, `moe_cpu_pinned=18`, `max_cpu_batch_tokens=16`）を `8.0 GiB` 上限で計測した結果を収めています。
-
-- `18,101` トークンの長文ログを `42.95 ms` で `2,669` トークン（退避 `194` ターン、維持 `29` ターン、履歴途中 `system` 1 件折り畳み）へ圧縮し、初期約束の 3 項目（`銀の懐中時計`・`北の灯台`・`金曜`）をすべて想起しました。
-- 全ターンで `peak_reserved_gib` は `5.822 GiB`、2 スロットの CPU スナップショット合計は `210.1 MiB` でした。
-- TTFT は初回コールド（`2,665` 新規プリフィル）の `66.823 s` から、2 ターン目（`hit_rate=96.84%`、`epoch_reused=true`、増分 `87` トークン）で `2.133 s`（`31.3×`）、同一ターンのリトライ（`hit_rate=100.0%`、増分 `0` トークン）で `0.242 s`（`276.1×`）へ短縮されました。初回コールドの `66.823 s` は CPU 側 18 層の `max_cpu_batch_tokens=16` が律速要因です。
+`18,101` トークンの長文ログを `2,669` トークン（退避 `194` ターン、維持 `29` ターン、履歴途中の `system` 1 件を折り畳み）へ圧縮し、初期の約束 3 項目（`銀の懐中時計`・`北の灯台`・`金曜`）をすべて思い出せることを確認しています。記録は [`benchmarks/kv_compaction_8gb_verification.json`](benchmarks/kv_compaction_8gb_verification.json) にあります（待ち時間の値は 0.1 のものです）。
 
 ---
 
@@ -143,7 +159,7 @@ pip install torch --index-url https://download.pytorch.org/whl/cu128
 pip install -e .
 ```
 
-Windows ネイティブでは Linux 専用の `kernels-community/causal-conv1d` および `mamba-ssm` ハブカーネルを自動でスキップし、PyTorch 参照実装へ安全にフォールバックします。また x86_64 Windows 向けに静的 CRT リンク済みのネイティブ AVX2+FMA CPU-MoE DLL（`src/edama_studio/prebuilt/edama_cpu_moe_win_amd64.dll`、`rust-cdylib+avx2+fma+multithread`）を同梱しているため、Rust や C++ コンパイラを入れずにそのまま高速動作します。
+Windows ネイティブでは Linux 専用の `kernels-community/causal-conv1d` および `mamba-ssm` ハブカーネルを自動でスキップし、PyTorch 参照実装へ安全にフォールバックします。同じ 8 GiB の条件で実モデルを動かし、8,024 トークンの入力でも `6.86 GiB` に収まることを確認しています。また x86_64 Windows 向けに静的 CRT リンク済みのネイティブ AVX2+FMA CPU-MoE DLL（`src/edama_studio/prebuilt/edama_cpu_moe_win_amd64.dll`、`rust-cdylib+avx2+fma+multithread`）を同梱しているため、Rust や C++ コンパイラを入れずにそのまま高速動作します。
 
 - `EDAMA_CPU_MOE_BACKEND=pytorch` はフォールバックの計測用です。通常利用時は未設定（または `auto`）にしてください。`pytorch` を指定したまま CUDA / ROCm GPU で実行した場合も、CPU FP32 展開ではなく pinned PCIe 経由のアクティブ Expert GPU `bmm` へ委譲します。
 - モデルを再ダウンロード・更新する場合は、`huggingface_hub >= 1.0` に同梱される `hf` コマンドを使います（Windows は `hf.exe`）。例として `hf download StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-ternary --force-download` を実行します。
@@ -208,9 +224,9 @@ for chunk in stream:
 ## ディレクトリ構成
 
 - `csrc/edama_cpu_moe.cpp` は常駐 C++17 スレッドプール + AVX2/FMA 対応の CPU-MoE カーネルです（Linux / WSL2 / macOS / Colab 向け。PyTorch の OpenMP ランタイムとの競合を避けるため `-fopenmp` は使わず `-pthread` を使用）。
-- `rust_cpu_moe/` は外部クレート依存ゼロ・常駐スレッドプール搭載の Rust `cdylib` カーネルです（Windows `cargo` 向け）。
+- `rust_cpu_moe/` は同じ計算を行う Rust `cdylib` カーネルです（外部クレート依存ゼロ、Rust 1.86 以降、AVX2 必須）。同梱の Windows 用 DLL はこのソースからビルドしています。
 - `src/edama_studio/` はハイブリッドパッチ (`cpu_moe.py`)、ランタイム状態管理 (`runtime.py`)、ストリーミング生成 (`generation.py`)、長文コンテキスト圧縮 (`compaction.py`)、Hybrid KV + Mamba-2 + Engram キャッシュ (`kv_cache.py`)、ゼロ依存 HTTP/SSE サーバー (`server.py`)、および Warm-Paper UI (`static/`) を収めています。
-- `src/edama_ft/` は `EdamaEngramSidecar`、`EngramEdit`、`Looped LoRA`、3 値化 / W4A8 / INT4 ローダー、キャラクターデータセット変換のランタイム群です。
+- `src/edama_ft/` は `EdamaEngramSidecar`、`EngramEdit`、`Looped LoRA`、3 値化 / W4A8 / INT4 ローダーと共通の Expert 計算 (`routed_experts.py`)、キャラクターデータセット変換のランタイム群です。
 - `AI_AGENT_HOWTO_JA.md` と `CHARACTER_GUIDE_JA.md` はオリジナルキャラクター作成ガイド、`examples/` はサンプルデータです。
 
 ---
@@ -218,11 +234,13 @@ for chunk in stream:
 ## テスト
 
 ```bash
-CUDA_VISIBLE_DEVICES="" pytest -v tests/
+pip install -e ".[dev]"
+CUDA_VISIBLE_DEVICES=-1 pytest tests/                                               # CPU だけで動く試験
+CUDA_VISIBLE_DEVICES=0 pytest tests/test_routed_experts.py tests/test_loaders.py   # GPU を使う試験
 ```
 
-- `test_cpu_moe_kernel.py`・`test_studio_server.py`・`test_compaction.py`・`test_kv_cache.py` の **`22 passed, 1 skipped`** を WSL2 CPU 環境で確認しました（skip は WSL2 側の `cargo` 未導入による Rust テスト）。
-- Windows 上の Rust DLL ビルド（`cargo build --release --offline`）も通過しています。
+- CPU の試験は WSL2 で `104 passed, 12 skipped`、Windows で `105 passed, 11 skipped` です。skip は GPU が必要な試験と、WSL2 側に `cargo` が無いための Rust の試験です。
+- GPU の試験は WSL2 と Windows の両方で `30 passed` です。
 
 ---
 
