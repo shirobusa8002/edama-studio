@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import weakref
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -16,6 +17,23 @@ from edama_ft.engram import _unwrap_backbone
 
 LOOPED_CONFIG_NAME = "looped_lora_config.json"
 LOOPED_WEIGHTS_NAME = "looped_lora.safetensors"
+_TRUTHY_ENV = frozenset({"1", "true", "yes", "on"})
+
+
+def _cuda_fast_lora_enabled() -> bool:
+    return (
+        os.environ.get("EDAMA_FAST_DECODE", "0").strip().lower() in _TRUTHY_ENV
+        and os.environ.get("EDAMA_GPU_MOE_BACKEND", "").strip().lower() == "cuda"
+    )
+
+
+def _load_cuda_moe_bindings() -> Any | None:
+    try:
+        from edama_studio import cuda_moe
+
+        return cuda_moe
+    except ImportError:
+        return None
 
 
 @dataclass(frozen=True)
@@ -79,6 +97,46 @@ class MoERecurrentStepCell(nn.Module):
         block_norm: nn.Module,
         shared_experts: nn.Module | None,
     ) -> torch.Tensor:
+        if (
+            _cuda_fast_lora_enabled()
+            and not self.training
+            and not torch.is_grad_enabled()
+            and h_cur.is_cuda
+            and h_cur.dtype == torch.bfloat16
+            and h_0.dtype == torch.bfloat16
+            and h_0.device == h_cur.device
+            and getattr(block_norm, "weight", None) is not None
+            and block_norm.weight.dtype == torch.bfloat16
+            and block_norm.weight.device == h_cur.device
+            and self.err_norm.weight.dtype == torch.bfloat16
+            and self.assoc_A.weight.dtype == torch.bfloat16
+            and self.assoc_B.weight.dtype == torch.bfloat16
+            and self.err_scale.dtype == torch.float32
+            and (shared_experts is None or self.shared_gate.dtype == torch.float32)
+        ):
+            cuda_moe = _load_cuda_moe_bindings()
+            kern = cuda_moe.load_native_cuda_moe() if cuda_moe is not None else None
+            if kern is not None and getattr(kern, "version", 0) >= 300:
+                eps_b = float(getattr(block_norm, "variance_epsilon", getattr(block_norm, "eps", 1e-5)))
+                eps_e = float(getattr(self.err_norm, "eps", 1e-5))
+                u_mod = cuda_moe.cuda_moe_err_norm_mod_bf16(
+                    h_cur, h_0, block_norm.weight, self.err_norm.weight, self.err_scale, eps_b, eps_e, kern
+                )
+                if u_mod is not None:
+                    shared_delta = shared_experts(u_mod) if shared_experts is not None else None
+                    if shared_delta is None or shared_delta.dtype == torch.bfloat16:
+                        assoc_raw = self.assoc_B(F.silu(self.assoc_A(u_mod)))
+                        ep = cuda_moe.cuda_moe_rec_epilogue_bf16(
+                            h_cur,
+                            shared_delta,
+                            assoc_raw,
+                            self.shared_gate if shared_delta is not None else None,
+                            self.scaling,
+                            kern,
+                        )
+                        if ep is not None:
+                            return ep
+
         u = block_norm(h_cur.to(dtype=block_norm.weight.dtype))
         err_in = (h_cur - h_0).to(dtype=self.err_norm.weight.dtype)
         err = self.err_norm(err_in)
@@ -109,8 +167,49 @@ class RankRecurrentCell(nn.Module):
             )
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
-        if len(self.steps) == 0:
+        n_steps = len(self.steps)
+        if n_steps == 0:
             return z
+        rank = int(z.shape[-1]) if z.ndim >= 1 else 0
+        if (
+            _cuda_fast_lora_enabled()
+            and not self.training
+            and not torch.is_grad_enabled()
+            and z.is_cuda
+            and z.dtype == torch.bfloat16
+            and 1 <= n_steps <= 4
+            and 1 <= rank <= 128
+            and self.steps[0][2].weight.dtype == torch.bfloat16
+        ):
+            cuda_moe = _load_cuda_moe_bindings()
+            kern = cuda_moe.load_native_cuda_moe() if cuda_moe is not None else None
+            if kern is not None and getattr(kern, "version", 0) >= 300:
+                ptrs = [0, 0, 0, 0, 0, 0, 0, 0]
+                ok = True
+                for i in range(n_steps):
+                    nw = self.steps[i][0].weight
+                    pw = self.steps[i][2].weight
+                    if (
+                        tuple(nw.shape) != (rank,)
+                        or tuple(pw.shape) != (rank, rank)
+                        or nw.dtype != torch.bfloat16
+                        or pw.dtype != torch.bfloat16
+                        or nw.device != z.device
+                        or pw.device != z.device
+                        or not nw.is_contiguous()
+                        or not pw.is_contiguous()
+                        or self.steps[i][2].bias is not None
+                    ):
+                        ok = False
+                        break
+                    ptrs[2 * i] = nw.data_ptr()
+                    ptrs[2 * i + 1] = pw.data_ptr()
+                if ok:
+                    eps = float(getattr(self.steps[0][0], "eps", 1e-5))
+                    out = cuda_moe.cuda_rank_recurrent_bf16(z, tuple(ptrs), n_steps, eps, kern)
+                    if out is not None:
+                        return out
+
         target_dtype = self.steps[0][2].weight.dtype
         h = z.to(dtype=target_dtype)
         for step in self.steps:
@@ -125,6 +224,7 @@ class LoopedLoraController(nn.Module):
         self.moe_cells = nn.ModuleDict()
         self.rank_cells = nn.ModuleDict()
         self._orig_forwards: dict[int, Any] = {}
+        self._orig_lora_forwards: list[tuple[nn.Module, Any]] = []
         self._hook_handles: list[Any] = []
         self._backbone_ref: Any = None
 
@@ -195,6 +295,7 @@ class LoopedLoraController(nn.Module):
             p.requires_grad_(is_trainable)
 
         self._bind_hooks(model, backbone)
+        backbone.__dict__.pop("_edama_static_runner", None)
         return self
 
     def _bind_hooks(self, model: nn.Module, backbone: nn.Module) -> None:
@@ -250,6 +351,67 @@ class LoopedLoraController(nn.Module):
 
                 self._hook_handles.append(mod.register_forward_hook(make_rank_hook(cell)))
 
+        for mod_name, mod in model.named_modules():
+            lora_a_dict = getattr(mod, "lora_A", None)
+            lora_b_dict = getattr(mod, "lora_B", None)
+            base_layer = getattr(mod, "base_layer", None)
+            scaling_dict = getattr(mod, "scaling", None)
+            if (
+                base_layer is None
+                or not isinstance(lora_a_dict, (dict, nn.ModuleDict))
+                or not isinstance(lora_b_dict, (dict, nn.ModuleDict))
+                or not isinstance(scaling_dict, dict)
+                or "default" not in lora_a_dict
+                or "default" not in lora_b_dict
+                or not isinstance(base_layer, nn.Linear)
+            ):
+                continue
+            rank_key = f"{mod_name}__lora_A__default".replace(".", "__")
+            rc_opt = self.rank_cells[rank_key] if rank_key in self.rank_cells else None
+            orig_l_fwd = mod.forward
+            self._orig_lora_forwards.append((mod, orig_l_fwd))
+
+            def make_fast_lora_fwd(l_mod: nn.Module, b_lin: nn.Linear, r_cell: RankRecurrentCell | None, fallback_fwd):
+                def fast_lora_fwd(x: torch.Tensor, *args, **kwargs):
+                    if (
+                        _cuda_fast_lora_enabled()
+                        and not l_mod.training
+                        and not torch.is_grad_enabled()
+                        and not args
+                        and not kwargs
+                        and not getattr(l_mod, "merged", False)
+                        and not getattr(l_mod, "disable_adapters", False)
+                        and list(getattr(l_mod, "active_adapters", ())) == ["default"]
+                        and not getattr(l_mod, "fan_in_fan_out", False)
+                        and not getattr(l_mod, "use_dora", False)
+                        and not getattr(l_mod, "lora_magnitude_vector", None)
+                        and l_mod.lora_A["default"].bias is None
+                        and l_mod.lora_B["default"].bias is None
+                        and not b_lin._forward_hooks
+                        and not b_lin._forward_pre_hooks
+                        and x.is_cuda
+                        and x.dtype == torch.bfloat16
+                        and b_lin.weight.dtype == torch.bfloat16
+                    ):
+                        base_out = F.linear(x, b_lin.weight, b_lin.bias)
+                        la_w = l_mod.lora_A["default"].weight
+                        lb_w = l_mod.lora_B["default"].weight
+                        sc = float(l_mod.scaling["default"])
+                        z = F.linear(x if la_w.dtype == x.dtype else x.to(la_w.dtype), la_w)
+                        if r_cell is not None:
+                            z = r_cell(z)
+                        if z.dtype != base_out.dtype:
+                            z = z.to(base_out.dtype)
+                        out_2d = base_out.contiguous().view(-1, base_out.shape[-1])
+                        lb_cast = lb_w if lb_w.dtype == base_out.dtype else lb_w.to(base_out.dtype)
+                        out_2d.addmm_(z.contiguous().view(-1, z.shape[-1]), lb_cast.t(), beta=1.0, alpha=sc)
+                        return out_2d.view(base_out.shape)
+                    return fallback_fwd(x, *args, **kwargs)
+
+                return fast_lora_fwd
+
+            mod.forward = make_fast_lora_fwd(mod, base_layer, rc_opt, orig_l_fwd)
+
     def remove_hooks(self) -> None:
         backbone = self._backbone_ref() if self._backbone_ref is not None else None
         if backbone is not None:
@@ -257,7 +419,11 @@ class LoopedLoraController(nn.Module):
                 backbone.layers[layer_idx].forward = orig_fwd
             if hasattr(backbone, "_edama_loop_refiner"):
                 delattr(backbone, "_edama_loop_refiner")
+            backbone.__dict__.pop("_edama_static_runner", None)
         self._orig_forwards.clear()
+        for l_mod, orig_l_fwd in self._orig_lora_forwards:
+            l_mod.forward = orig_l_fwd
+        self._orig_lora_forwards.clear()
         for h in self._hook_handles:
             h.remove()
         self._hook_handles.clear()

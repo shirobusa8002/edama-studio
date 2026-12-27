@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import math
 import mmap
+import os
 from collections.abc import Sequence
 
 import torch
@@ -132,6 +133,101 @@ class QuantizedExperts(nn.Module):
             return _ExpertMLPFn.apply(self, *args)
         return self.run_experts(*args)
 
+    def _cuda_moe_spec(self) -> tuple[str, bool, bool] | None:
+        is_relu2 = bool(getattr(self, "_is_relu2", False))
+        if not is_relu2:
+            act = getattr(self, "act_fn", None)
+            if not (act is F.silu or isinstance(act, nn.SiLU) or type(act).__name__ in ("SiLU", "SiLUActivation")):
+                return None
+
+        base_act_quant = type(self).quantize_activation is QuantizedExperts.quantize_activation
+        w4a8_act_quant = (
+            not base_act_quant
+            and self.__class__.__name__ == "W4A8NemotronHExperts"
+            and not getattr(self, "prefer_fp8_tc", False)
+            and getattr(self, "group_size", 64) == 64
+        )
+        if not base_act_quant and not w4a8_act_quant:
+            return None
+
+        deq_name = getattr(self.dequantize, "__name__", "")
+        up_codes, up_scales, down_codes, down_scales = self.matrices()
+        if up_scales.requires_grad or down_scales.requires_grad:
+            return None
+        if base_act_quant and deq_name == "dequantize_ternary_q2":
+            if up_scales.dtype == torch.float16 and down_scales.dtype == torch.float16:
+                return ("ternary", is_relu2, False)
+            return None
+        if deq_name == "dequantize_int4_per_group":
+            if (
+                up_scales.dtype == torch.bfloat16
+                and down_scales.dtype == torch.bfloat16
+                and getattr(self, "group_size", 64) == 64
+                and getattr(self, "g_up", 64) == 64
+                and getattr(self, "g_down", 64) == 64
+            ):
+                return ("int4", is_relu2, w4a8_act_quant)
+        return None
+
+    def _try_cuda_forward(
+        self,
+        hidden_states: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+    ) -> torch.Tensor | None:
+        if self.training or torch.is_grad_enabled():
+            return None
+        if hidden_states.device.type != "cuda" or hidden_states.ndim != 2:
+            return None
+        if os.environ.get("EDAMA_GPU_MOE_BACKEND", "").strip().lower() not in ("cuda", "1", "true", "yes", "on"):
+            return None
+
+        dev = hidden_states.device
+        up_codes, up_scales, down_codes, down_scales = self.matrices()
+        if (
+            up_codes.device != dev
+            or up_scales.device != dev
+            or down_codes.device != dev
+            or down_scales.device != dev
+            or top_k_index.device != dev
+            or top_k_weights.device != dev
+        ):
+            return None
+
+        spec = self._cuda_moe_spec()
+        if spec is None:
+            return None
+
+        try:
+            from edama_studio.cuda_moe import (
+                cuda_moe_int4_forward,
+                cuda_moe_ternary_forward,
+                gpu_moe_max_tokens,
+                load_native_cuda_moe,
+            )
+        except ImportError:
+            return None
+
+        max_tok = gpu_moe_max_tokens(getattr(self, "_edama_max_cuda_tokens", None))
+        if not torch.cuda.is_current_stream_capturing() and int(hidden_states.shape[0]) > max_tok:
+            return None
+
+        kern = load_native_cuda_moe()
+        if kern is None:
+            return None
+        kind, is_relu2, is_w4a8 = spec
+        if kind == "ternary":
+            return cuda_moe_ternary_forward(
+                hidden_states, top_k_index, top_k_weights,
+                up_codes, up_scales, down_codes, down_scales,
+                is_relu2=is_relu2, kernel=kern,
+            )
+        return cuda_moe_int4_forward(
+            hidden_states, top_k_index, top_k_weights,
+            up_codes, up_scales, down_codes, down_scales,
+            is_relu2=is_relu2, is_w4a8=is_w4a8, kernel=kern,
+        )
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -141,10 +237,13 @@ class QuantizedExperts(nn.Module):
         tokens, top_k = top_k_index.shape
         if tokens == 0 or top_k == 0:
             return hidden_states * 0.0
+        fused = self._try_cuda_forward(hidden_states, top_k_index, top_k_weights)
+        if fused is not None:
+            return fused
         valid = (top_k_index >= 0) & (top_k_index < self.num_experts)
         routes = torch.where(valid, top_k_index, 0).reshape(-1)
         weights = torch.where(valid, top_k_weights, 0.0).unsqueeze(-1)
-        if tokens <= 2:
+        if tokens <= 2 or (hidden_states.is_cuda and torch.cuda.is_current_stream_capturing()):
             x = hidden_states.unsqueeze(1).expand(-1, top_k, -1).reshape(-1, 1, self.input_dim)
             outputs = self._call_experts(routes, x)
         else:

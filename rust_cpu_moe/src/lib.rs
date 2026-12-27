@@ -64,9 +64,15 @@ impl Pool {
         static POOL: OnceLock<&'static Pool> = OnceLock::new();
         POOL.get_or_init(|| {
             let pool: &'static Pool = Box::leak(Box::new(Pool {
-                slots: (0..hardware_threads().min(16)).map(|_| Slot::default()).collect(),
+                slots: (0..hardware_threads().min(16))
+                    .map(|_| Slot::default())
+                    .collect(),
                 one_job: Mutex::new(()),
-                job: UnsafeCell::new(Job { call: call_job::<fn(usize, usize)>, ctx: std::ptr::null(), threads: 1 }),
+                job: UnsafeCell::new(Job {
+                    call: call_job::<fn(usize, usize)>,
+                    ctx: std::ptr::null(),
+                    threads: 1,
+                }),
                 remaining: AtomicUsize::new(0),
                 caller_asleep: AtomicBool::new(false),
                 done: (Mutex::new(()), Condvar::new()),
@@ -86,7 +92,13 @@ impl Pool {
         }
         let _one_job = self.one_job.lock().unwrap();
         // SAFETY: the previous job has ended, and `f` outlives this one because we wait for `remaining` below.
-        unsafe { *self.job.get() = Job { call: call_job::<F>, ctx: std::ptr::from_ref(f).cast(), threads } };
+        unsafe {
+            *self.job.get() = Job {
+                call: call_job::<F>,
+                ctx: std::ptr::from_ref(f).cast(),
+                threads,
+            }
+        };
         self.remaining.store(threads - 1, Relaxed);
         for slot in &self.slots[1..threads] {
             slot.epoch.fetch_add(1, SeqCst);
@@ -148,13 +160,23 @@ fn hardware_threads() -> usize {
 
 /// One or two tokens are limited by RAM bandwidth, so more than 8 threads only adds synchronisation.
 fn pick_threads(requested: i32, tokens: usize) -> usize {
-    let budget = if requested > 0 { requested as usize } else { (hardware_threads() / 2).max(1) };
-    let useful = if tokens <= 2 { 8 } else { (8 + (tokens - 2) * 8 / 6).min(16) };
+    let budget = if requested > 0 {
+        requested as usize
+    } else {
+        (hardware_threads() / 2).max(1)
+    };
+    let useful = if tokens <= 2 {
+        8
+    } else {
+        (8 + (tokens - 2) * 8 / 6).min(16)
+    };
     budget.min(useful)
 }
 
 fn parallel_chunks(threads: usize, n: usize, f: impl Fn(Range<usize>) + Sync) {
-    Pool::get().run(threads.min(n), &|id, total| f(n * id / total..n * (id + 1) / total));
+    Pool::get().run(threads.min(n), &|id, total| {
+        f(n * id / total..n * (id + 1) / total)
+    });
 }
 
 fn parallel_tiles(threads: usize, n: usize, f: impl Fn(usize) + Sync) {
@@ -275,7 +297,11 @@ unsafe fn dot(a: *const f32, b: *const f32, n: usize) -> f32 {
     let mut i = 0;
     while i + 32 <= n {
         for (k, sum) in acc.iter_mut().enumerate() {
-            *sum = _mm256_fmadd_ps(_mm256_loadu_ps(a.add(i + 8 * k)), _mm256_loadu_ps(b.add(i + 8 * k)), *sum);
+            *sum = _mm256_fmadd_ps(
+                _mm256_loadu_ps(a.add(i + 8 * k)),
+                _mm256_loadu_ps(b.add(i + 8 * k)),
+                *sum,
+            );
         }
         i += 32;
     }
@@ -283,7 +309,10 @@ unsafe fn dot(a: *const f32, b: *const f32, n: usize) -> f32 {
         acc[0] = _mm256_fmadd_ps(_mm256_loadu_ps(a.add(i)), _mm256_loadu_ps(b.add(i)), acc[0]);
         i += 8;
     }
-    let mut sum = hsum(_mm256_add_ps(_mm256_add_ps(acc[0], acc[1]), _mm256_add_ps(acc[2], acc[3])));
+    let mut sum = hsum(_mm256_add_ps(
+        _mm256_add_ps(acc[0], acc[1]),
+        _mm256_add_ps(acc[2], acc[3]),
+    ));
     while i < n {
         sum += *a.add(i) * *b.add(i);
         i += 1;
@@ -319,9 +348,20 @@ trait Format {
     const HAS_GAIN: bool;
 
     unsafe fn load_scales(src: *const u16, n: usize, dst: *mut f32);
-    unsafe fn pack(x: *const f32, groups: usize, dst: *mut Self::Elem, bias: *mut f32, gain: *mut f32);
+    unsafe fn pack(
+        x: *const f32,
+        groups: usize,
+        dst: *mut Self::Elem,
+        bias: *mut f32,
+        gain: *mut f32,
+    );
     unsafe fn block<const NR: usize, const NT: usize>(
-        w: *const u8, stride: usize, sc: *const f32, groups: usize, x: &[*const Self::Elem], out: &[*mut f32],
+        w: *const u8,
+        stride: usize,
+        sc: *const f32,
+        groups: usize,
+        x: &[*const Self::Elem],
+        out: &[*mut f32],
     );
 }
 
@@ -340,7 +380,10 @@ impl Format for TernaryF32 {
             let count = (n - i).min(8);
             std::ptr::copy_nonoverlapping(src.add(i), half.as_mut_ptr(), count);
             let mut full = [0f32; 8];
-            _mm256_storeu_ps(full.as_mut_ptr(), _mm256_cvtph_ps(_mm_loadu_si128(half.as_ptr().cast())));
+            _mm256_storeu_ps(
+                full.as_mut_ptr(),
+                _mm256_cvtph_ps(_mm_loadu_si128(half.as_ptr().cast())),
+            );
             std::ptr::copy_nonoverlapping(full.as_ptr(), dst.add(i), count);
         }
     }
@@ -353,7 +396,12 @@ impl Format for TernaryF32 {
     #[inline]
     #[target_feature(enable = "avx2,fma,f16c")]
     unsafe fn block<const NR: usize, const NT: usize>(
-        w: *const u8, stride: usize, sc: *const f32, groups: usize, x: &[*const f32], out: &[*mut f32],
+        w: *const u8,
+        stride: usize,
+        sc: *const f32,
+        groups: usize,
+        x: &[*const f32],
+        out: &[*mut f32],
     ) {
         // vpermilps reads the low 2 bits of each lane, so a scaled {-1, 0, +1} table replaces expand, convert and multiply.
         let table = _mm256_setr_ps(-1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 1.0, 0.0);
@@ -370,7 +418,8 @@ impl Format for TernaryF32 {
                     for t in 0..NT {
                         let v = x.get_unchecked(t).add(g * GROUP + c * 16);
                         lo_acc[r][t] = _mm256_fmadd_ps(w_lo, _mm256_loadu_ps(v), lo_acc[r][t]);
-                        hi_acc[r][t] = _mm256_fmadd_ps(w_hi, _mm256_loadu_ps(v.add(8)), hi_acc[r][t]);
+                        hi_acc[r][t] =
+                            _mm256_fmadd_ps(w_hi, _mm256_loadu_ps(v.add(8)), hi_acc[r][t]);
                     }
                     lo = _mm256_srli_epi32::<2>(lo);
                     hi = _mm256_srli_epi32::<2>(hi);
@@ -409,7 +458,12 @@ impl Format for Int4F32 {
     #[inline]
     #[target_feature(enable = "avx2,fma,f16c")]
     unsafe fn block<const NR: usize, const NT: usize>(
-        w: *const u8, stride: usize, sc: *const f32, groups: usize, x: &[*const f32], out: &[*mut f32],
+        w: *const u8,
+        stride: usize,
+        sc: *const f32,
+        groups: usize,
+        x: &[*const f32],
+        out: &[*mut f32],
     ) {
         let low = _mm256_set1_epi32(15);
         let mut acc = [[_mm256_setzero_ps(); NT]; NR];
@@ -467,7 +521,10 @@ impl Format for Int4A8 {
             for i in 0..32 {
                 for plane in 0..2 {
                     let value = *x.add(g * GROUP + 2 * i + plane) * inverse;
-                    let code: i32 = value.clamp(-127.0, 127.0).round_ties_even().to_int_unchecked();
+                    let code: i32 = value
+                        .clamp(-127.0, 127.0)
+                        .round_ties_even()
+                        .to_int_unchecked();
                     *dst.add(g * GROUP + 32 * plane + i) = code as i8;
                     sum += code;
                 }
@@ -479,7 +536,12 @@ impl Format for Int4A8 {
     #[inline]
     #[target_feature(enable = "avx2,fma,f16c")]
     unsafe fn block<const NR: usize, const NT: usize>(
-        w: *const u8, stride: usize, sc: *const f32, groups: usize, x: &[*const i8], out: &[*mut f32],
+        w: *const u8,
+        stride: usize,
+        sc: *const f32,
+        groups: usize,
+        x: &[*const i8],
+        out: &[*mut f32],
     ) {
         let low = _mm256_set1_epi8(15);
         let ones = _mm256_set1_epi16(1);
@@ -497,7 +559,11 @@ impl Format for Int4A8 {
                         _mm256_maddubs_epi16(even, _mm256_loadu_si256(v)),
                         _mm256_maddubs_epi16(odd, _mm256_loadu_si256(v.add(1))),
                     );
-                    acc[r][t] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(pairs, ones)), scale, acc[r][t]);
+                    acc[r][t] = _mm256_fmadd_ps(
+                        _mm256_cvtepi32_ps(_mm256_madd_epi16(pairs, ones)),
+                        scale,
+                        acc[r][t],
+                    );
                 }
             }
         }
@@ -516,8 +582,13 @@ impl Format for Int4A8 {
 /// Multiplies TILE_ROWS weight rows with the activation vectors `x`; `out[t]` receives the rows of token `t`.
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn multiply_tile<F: Format>(
-    w: *const u8, scales: *const u16, groups: usize,
-    x: &[*const F::Elem], bias: &[*const f32], gain: &[f32], out: &[*mut f32],
+    w: *const u8,
+    scales: *const u16,
+    groups: usize,
+    x: &[*const F::Elem],
+    bias: &[*const f32],
+    gain: &[f32],
+    out: &[*mut f32],
 ) {
     let mut sc = MaybeUninit::<[f32; TILE_ROWS * MAX_GROUPS]>::uninit();
     let sc: *mut f32 = sc.as_mut_ptr().cast();
@@ -594,11 +665,17 @@ struct Packed<E> {
 
 impl<E> Packed<E> {
     fn size(rows: usize, width: usize) -> usize {
-        bytes_for::<E>(rows * width) + bytes_for::<f32>(rows * (width / GROUP)) + bytes_for::<f32>(rows)
+        bytes_for::<E>(rows * width)
+            + bytes_for::<f32>(rows * (width / GROUP))
+            + bytes_for::<f32>(rows)
     }
 
     fn take(scratch: &mut Scratch, rows: usize, width: usize) -> Self {
-        Packed { data: scratch.take(rows * width), bias: scratch.take(rows * (width / GROUP)), gain: scratch.take(rows) }
+        Packed {
+            data: scratch.take(rows * width),
+            bias: scratch.take(rows * (width / GROUP)),
+            gain: scratch.take(rows),
+        }
     }
 }
 
@@ -618,11 +695,23 @@ struct Matrix {
 }
 
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn pack_rows<F: Format>(threads: usize, src: Ptr<f32>, rows: usize, width: usize, dst: &Packed<F::Elem>) {
+unsafe fn pack_rows<F: Format>(
+    threads: usize,
+    src: Ptr<f32>,
+    rows: usize,
+    width: usize,
+    dst: &Packed<F::Elem>,
+) {
     let (groups, data, bias, gain) = (width / GROUP, dst.data, dst.bias, dst.gain);
     parallel_chunks(if rows >= 16 { threads } else { 1 }, rows, |range| {
         for i in range {
-            F::pack(src.at(i * width), groups, data.at(i * width), bias.at(i * groups), gain.at(i));
+            F::pack(
+                src.at(i * width),
+                groups,
+                data.at(i * width),
+                bias.at(i * groups),
+                gain.at(i),
+            );
         }
     });
 }
@@ -630,8 +719,13 @@ unsafe fn pack_rows<F: Format>(threads: usize, src: Ptr<f32>, rows: usize, width
 /// Row `s` of `dst` receives the product of route `s`, whose activation vector is row `source(s)` of `input`.
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn multiply<F: Format>(
-    threads: usize, matrix: &Matrix, runs: &[Run], input: &Packed<F::Elem>, source: impl Fn(usize) -> usize + Sync,
-    dst: Ptr<f32>, act: Option<bool>,
+    threads: usize,
+    matrix: &Matrix,
+    runs: &[Run],
+    input: &Packed<F::Elem>,
+    source: impl Fn(usize) -> usize + Sync,
+    dst: Ptr<f32>,
+    act: Option<bool>,
 ) {
     let (rows, groups) = (matrix.rows, matrix.groups);
     let (codes, scales) = (matrix.codes, matrix.scales);
@@ -657,7 +751,15 @@ unsafe fn multiply<F: Format>(
                 to[j] = dst.at((first + j) * rows + row);
             }
             let w = codes.at(base * F::ROW_BYTES_PER_GROUP);
-            multiply_tile::<F>(w, scales.at(base), groups, &x[..n], &offsets[..n], &steps[..n], &to[..n]);
+            multiply_tile::<F>(
+                w,
+                scales.at(base),
+                groups,
+                &x[..n],
+                &offsets[..n],
+                &steps[..n],
+                &to[..n],
+            );
             if let Some(relu2) = act {
                 for &v in &to[..n] {
                     activate(v, relu2);
@@ -669,15 +771,33 @@ unsafe fn multiply<F: Format>(
 
 #[target_feature(enable = "avx2,fma,f16c")]
 unsafe fn moe_forward<F: Format>(
-    scratch: &mut Scratch, x: *const f32, top_k_idx: *const i32, top_k_w: *const f32,
-    up: (*const u8, *const u16), down: (*const u8, *const u16), out: *mut f32, dims: &Dims, relu2: bool, requested_threads: i32,
+    scratch: &mut Scratch,
+    x: *const f32,
+    top_k_idx: *const i32,
+    top_k_w: *const f32,
+    up: (*const u8, *const u16),
+    down: (*const u8, *const u16),
+    out: *mut f32,
+    dims: &Dims,
+    relu2: bool,
+    requested_threads: i32,
 ) {
-    let &Dims { t: tokens, k, m, e, top_k } = dims;
+    let &Dims {
+        t: tokens,
+        k,
+        m,
+        e,
+        top_k,
+    } = dims;
     std::ptr::write_bytes(out, 0, tokens * k);
     let slots = tokens * top_k;
     scratch.reserve(
-        bytes_for::<Route>(slots) + bytes_for::<Run>(slots) + Packed::<F::Elem>::size(tokens, k)
-            + Packed::<F::Elem>::size(slots, m) + bytes_for::<f32>(slots * m) + bytes_for::<f32>(slots * k),
+        bytes_for::<Route>(slots)
+            + bytes_for::<Run>(slots)
+            + Packed::<F::Elem>::size(tokens, k)
+            + Packed::<F::Elem>::size(slots, m)
+            + bytes_for::<f32>(slots * m)
+            + bytes_for::<f32>(slots * k),
     );
 
     let routes = scratch.take::<Route>(slots);
@@ -685,7 +805,11 @@ unsafe fn moe_forward<F: Format>(
     for s in 0..slots {
         let expert = *top_k_idx.add(s);
         if expert >= 0 && (expert as usize) < e {
-            routes.at(count).write(Route { expert: expert as usize, token: s / top_k, weight: *top_k_w.add(s) });
+            routes.at(count).write(Route {
+                expert: expert as usize,
+                token: s / top_k,
+                weight: *top_k_w.add(s),
+            });
             count += 1;
         }
     }
@@ -699,7 +823,11 @@ unsafe fn moe_forward<F: Format>(
     let mut n_runs = 0;
     for s in 0..count {
         if s == 0 || routes[s].expert != routes[s - 1].expert {
-            runs.at(n_runs).write(Run { expert: routes[s].expert, first: s, count: 0 });
+            runs.at(n_runs).write(Run {
+                expert: routes[s].expert,
+                first: s,
+                count: 0,
+            });
             n_runs += 1;
         }
         (*runs.at(n_runs - 1)).count += 1;
@@ -711,11 +839,29 @@ unsafe fn moe_forward<F: Format>(
     let hidden = scratch.take::<f32>(slots * m);
     let ph = Packed::<F::Elem>::take(scratch, slots, m);
     let y = scratch.take::<f32>(slots * k);
-    let up = Matrix { codes: Ptr::new(up.0), scales: Ptr::new(up.1), rows: m, groups: k / GROUP };
-    let down = Matrix { codes: Ptr::new(down.0), scales: Ptr::new(down.1), rows: k, groups: m / GROUP };
+    let up = Matrix {
+        codes: Ptr::new(up.0),
+        scales: Ptr::new(up.1),
+        rows: m,
+        groups: k / GROUP,
+    };
+    let down = Matrix {
+        codes: Ptr::new(down.0),
+        scales: Ptr::new(down.1),
+        rows: k,
+        groups: m / GROUP,
+    };
 
     pack_rows::<F>(threads, Ptr::new(x), tokens, k, &px);
-    multiply::<F>(threads, &up, runs, &px, |s| routes[s].token, hidden, Some(relu2));
+    multiply::<F>(
+        threads,
+        &up,
+        runs,
+        &px,
+        |s| routes[s].token,
+        hidden,
+        Some(relu2),
+    );
     pack_rows::<F>(threads, hidden, count, m, &ph);
     multiply::<F>(threads, &down, runs, &ph, |s| s, y, None);
 
@@ -724,7 +870,8 @@ unsafe fn moe_forward<F: Format>(
         let len = range.len() * GROUP;
         for (s, route) in routes.iter().enumerate() {
             let src = std::slice::from_raw_parts(y.at(s * k + range.start * GROUP), len);
-            let dst = std::slice::from_raw_parts_mut(out.at(route.token * k + range.start * GROUP), len);
+            let dst =
+                std::slice::from_raw_parts_mut(out.at(route.token * k + range.start * GROUP), len);
             for (d, v) in dst.iter_mut().zip(src) {
                 *d += v * route.weight;
             }
@@ -733,7 +880,14 @@ unsafe fn moe_forward<F: Format>(
 }
 
 /// Keeps the top_k experts by score + bias, weighted by their plain score.
-fn select_experts(scores: &[f32], bias: &[f32], normalize: bool, scale: f32, idx: &mut [i32], w: &mut [f32]) {
+fn select_experts(
+    scores: &[f32],
+    bias: &[f32],
+    normalize: bool,
+    scale: f32,
+    idx: &mut [i32],
+    w: &mut [f32],
+) {
     let top_k = idx.len();
     let mut best = [f32::NEG_INFINITY; MAX_TOP_K];
     idx.fill(0);
@@ -750,14 +904,25 @@ fn select_experts(scores: &[f32], bias: &[f32], normalize: bool, scale: f32, idx
             w[at] = score;
         }
     }
-    let total = if normalize { 1e-20 + w.iter().sum::<f32>() } else { 1.0 };
+    let total = if normalize {
+        1e-20 + w.iter().sum::<f32>()
+    } else {
+        1.0
+    };
     for value in w {
         *value = *value / total * scale;
     }
 }
 
 #[target_feature(enable = "avx2,fma,f16c")]
-unsafe fn score_experts(x: Ptr<f32>, gate: Ptr<f32>, k: usize, e: usize, scores: Ptr<f32>, range: Range<usize>) {
+unsafe fn score_experts(
+    x: Ptr<f32>,
+    gate: Ptr<f32>,
+    k: usize,
+    e: usize,
+    scores: Ptr<f32>,
+    range: Range<usize>,
+) {
     for i in range {
         let logit = dot(x.at(i / e * k), gate.at(i % e * k), k);
         *scores.at(i) = 1.0 / (1.0 + (-logit).exp());
@@ -771,15 +936,27 @@ unsafe fn score_experts(x: Ptr<f32>, gate: Ptr<f32>, k: usize, e: usize, scores:
 /// Bit 0: worker pool, bit 1: AVX2+FMA, bit 2: Rust build.
 #[no_mangle]
 pub extern "C" fn edama_cpu_moe_backend_info() -> i32 {
-    let simd = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") && is_x86_feature_detected!("f16c");
+    let simd = is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("fma")
+        && is_x86_feature_detected!("f16c");
     1 | 4 | if simd { 2 } else { 0 }
 }
 
 /// The model's router for a single expert group: scores are sigmoid(gate * x).
 #[no_mangle]
 pub unsafe extern "C" fn edama_cpu_moe_route_f32(
-    x: *const f32, gate: *const f32, bias: *const f32, t: i32, k: i32, e: i32, top_k: i32,
-    normalize: i32, scale: f32, out_idx: *mut i32, out_w: *mut f32, num_threads: i32,
+    x: *const f32,
+    gate: *const f32,
+    bias: *const f32,
+    t: i32,
+    k: i32,
+    e: i32,
+    top_k: i32,
+    normalize: i32,
+    scale: f32,
+    out_idx: *mut i32,
+    out_w: *mut f32,
+    num_threads: i32,
 ) {
     if t <= 0 || k <= 0 || top_k <= 0 || top_k as usize > MAX_TOP_K || e < top_k {
         return;
@@ -789,11 +966,16 @@ pub unsafe extern "C" fn edama_cpu_moe_route_f32(
         scratch.reserve(bytes_for::<f32>(t * e));
         let scores = scratch.take::<f32>(t * e);
         let (x, gate) = (Ptr::new(x), Ptr::new(gate));
-        parallel_chunks(pick_threads(num_threads, t), t * e, |range| score_experts(x, gate, k, e, scores, range));
+        parallel_chunks(pick_threads(num_threads, t), t * e, |range| {
+            score_experts(x, gate, k, e, scores, range)
+        });
         let bias = std::slice::from_raw_parts(bias, e);
         for row in 0..t {
             select_experts(
-                std::slice::from_raw_parts(scores.at(row * e), e), bias, normalize != 0, scale,
+                std::slice::from_raw_parts(scores.at(row * e), e),
+                bias,
+                normalize != 0,
+                scale,
                 std::slice::from_raw_parts_mut(out_idx.add(row * top_k), top_k),
                 std::slice::from_raw_parts_mut(out_w.add(row * top_k), top_k),
             );
@@ -803,35 +985,97 @@ pub unsafe extern "C" fn edama_cpu_moe_route_f32(
 
 fn checked_dims(t: i32, k: i32, m: i32, e: i32, top_k: i32) -> Option<Dims> {
     let limit = (MAX_GROUPS * GROUP) as i32;
-    let ok = t > 0 && e > 0 && top_k > 0 && (1..=limit).contains(&k) && (1..=limit).contains(&m) && (k | m) % GROUP as i32 == 0;
-    ok.then_some(Dims { t: t as usize, k: k as usize, m: m as usize, e: e as usize, top_k: top_k as usize })
+    let ok = t > 0
+        && e > 0
+        && top_k > 0
+        && (1..=limit).contains(&k)
+        && (1..=limit).contains(&m)
+        && (k | m) % GROUP as i32 == 0;
+    ok.then_some(Dims {
+        t: t as usize,
+        k: k as usize,
+        m: m as usize,
+        e: e as usize,
+        top_k: top_k as usize,
+    })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn edama_cpu_moe_ternary_f32(
-    x: *const f32, top_k_idx: *const i32, top_k_w: *const f32,
-    up_q2: *const u8, up_scales_fp16: *const u16, down_q2: *const u8, down_scales_fp16: *const u16,
-    out: *mut f32, t: i32, k: i32, m: i32, e: i32, top_k: i32, is_relu2: i32, num_threads: i32,
+    x: *const f32,
+    top_k_idx: *const i32,
+    top_k_w: *const f32,
+    up_q2: *const u8,
+    up_scales_fp16: *const u16,
+    down_q2: *const u8,
+    down_scales_fp16: *const u16,
+    out: *mut f32,
+    t: i32,
+    k: i32,
+    m: i32,
+    e: i32,
+    top_k: i32,
+    is_relu2: i32,
+    num_threads: i32,
 ) {
     if let Some(dims) = checked_dims(t, k, m, e, top_k) {
         SCRATCH.with_borrow_mut(|scratch| {
             let (up, down) = ((up_q2, up_scales_fp16), (down_q2, down_scales_fp16));
-            moe_forward::<TernaryF32>(scratch, x, top_k_idx, top_k_w, up, down, out, &dims, is_relu2 != 0, num_threads);
+            moe_forward::<TernaryF32>(
+                scratch,
+                x,
+                top_k_idx,
+                top_k_w,
+                up,
+                down,
+                out,
+                &dims,
+                is_relu2 != 0,
+                num_threads,
+            );
         });
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn edama_cpu_moe_int4_f32(
-    x: *const f32, top_k_idx: *const i32, top_k_w: *const f32,
-    up_packed: *const u8, up_scales_bf16: *const u16, down_packed: *const u8, down_scales_bf16: *const u16,
-    out: *mut f32, t: i32, k: i32, m: i32, e: i32, top_k: i32, is_relu2: i32, is_w4a8: i32, num_threads: i32,
+    x: *const f32,
+    top_k_idx: *const i32,
+    top_k_w: *const f32,
+    up_packed: *const u8,
+    up_scales_bf16: *const u16,
+    down_packed: *const u8,
+    down_scales_bf16: *const u16,
+    out: *mut f32,
+    t: i32,
+    k: i32,
+    m: i32,
+    e: i32,
+    top_k: i32,
+    is_relu2: i32,
+    is_w4a8: i32,
+    num_threads: i32,
 ) {
     if let Some(dims) = checked_dims(t, k, m, e, top_k) {
         SCRATCH.with_borrow_mut(|scratch| {
             let (up, down) = ((up_packed, up_scales_bf16), (down_packed, down_scales_bf16));
-            let forward = if is_w4a8 != 0 { moe_forward::<Int4A8> } else { moe_forward::<Int4F32> };
-            forward(scratch, x, top_k_idx, top_k_w, up, down, out, &dims, is_relu2 != 0, num_threads);
+            let forward = if is_w4a8 != 0 {
+                moe_forward::<Int4A8>
+            } else {
+                moe_forward::<Int4F32>
+            };
+            forward(
+                scratch,
+                x,
+                top_k_idx,
+                top_k_w,
+                up,
+                down,
+                out,
+                &dims,
+                is_relu2 != 0,
+                num_threads,
+            );
         });
     }
 }

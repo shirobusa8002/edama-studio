@@ -33,6 +33,7 @@ from edama_studio.compaction import (
     summarize_turns_with_llm,
 )
 from edama_studio.cpu_moe import install_hybrid_cpu_moe_patches, remove_hybrid_cpu_moe_patches
+from edama_studio.fast_decode import invalidate_static_runner
 from edama_studio.kv_cache import HybridPrefixCache, KVCacheConfig
 from edama_studio.presets import get_preset
 
@@ -169,15 +170,22 @@ class RuntimeManager:
             self.lora_path = lora_path
             self.engram_path = engram_path
             self.hybrid_info = install_hybrid_cpu_moe_patches(model, num_threads=cpu_moe_threads)
+            invalidate_static_runner(model)
             self.prefix_cache.invalidate()
             self._layer_map = self._compute_layer_map()
             self.state = RuntimeState.READY
             self.last_error = None
             return self.get_status()
 
+    def _invalidate_decode_graphs(self) -> None:
+        invalidate_static_runner(self.model)
+        if self.base_model_ref is not self.model:
+            invalidate_static_runner(self.base_model_ref)
+
     def unload_model(self) -> dict[str, Any]:
         with self._lock:
             self.abort_event.set()
+            self._invalidate_decode_graphs()
             if self.model is not None:
                 try:
                     detach_looped_lora(self.model)
@@ -185,6 +193,8 @@ class RuntimeManager:
                     pass
                 try:
                     remove_hybrid_cpu_moe_patches(self.base_model_ref)
+                    if self.base_model_ref is not self.model and self.model is not None:
+                        remove_hybrid_cpu_moe_patches(self.model)
                 except Exception:
                     pass
             self.model = None
@@ -324,6 +334,7 @@ class RuntimeManager:
         with self._lock:
             if self.base_model_ref is None:
                 raise RuntimeError("モデルが読み込まれていません。")
+            self._invalidate_decode_graphs()
             use_offload = self.engram_cpu_offload if engram_cpu_offload is None else bool(engram_cpu_offload)
 
             if self.model is not None and self.model is not self.base_model_ref:
@@ -433,6 +444,7 @@ class RuntimeManager:
                 sidecar.eval()
                 self.sidecar = sidecar
                 self.engram_path = str(out_dir)
+                self._invalidate_decode_graphs()
                 self.prefix_cache.invalidate()
                 self._layer_map = self._compute_layer_map()
                 self.state = RuntimeState.READY

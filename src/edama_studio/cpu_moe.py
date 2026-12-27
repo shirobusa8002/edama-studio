@@ -26,6 +26,7 @@ from edama_ft.compact_moe import dequantize_int4_per_group
 from edama_ft.routed_experts import QuantizedExperts
 from edama_ft.ternary_moe import TernaryNemotronHExperts, dequantize_ternary_q2
 from edama_ft.w4a8_moe import W4A8NemotronHExperts
+from edama_studio.cuda_moe import gpu_moe_max_tokens, is_gpu_moe_cuda_enabled, load_native_cuda_moe
 
 _PKG_DIR = Path(__file__).resolve().parent
 _REPO_ROOT = _PKG_DIR.parents[1]
@@ -485,12 +486,15 @@ def install_hybrid_cpu_moe_patches(
     model: nn.Module,
     num_threads: int | None = None,
     max_cpu_batch_tokens: int | None = None,
+    max_cuda_batch_tokens: int | None = None,
 ) -> dict[str, Any]:
     """Patch every MoE layer whose experts are in system RAM. `max_cpu_batch_tokens=None` measures the best split."""
     remove_hybrid_cpu_moe_patches(model)
     kernel = load_native_cpu_moe()
-    model_device = next((p.device for p in model.parameters()), torch.device("cpu"))
+    model_device = next((t.device for t in (*model.parameters(), *model.buffers())), torch.device("cpu"))
     on_gpu = model_device.type == "cuda"
+    cuda_kernel = load_native_cuda_moe() if (on_gpu and is_gpu_moe_cuda_enabled()) else None
+    eff_cuda_tokens = gpu_moe_max_tokens(max_cuda_batch_tokens)
     plan = _HybridPlan(
         kernel=kernel,
         num_threads=num_threads,
@@ -499,7 +503,9 @@ def install_hybrid_cpu_moe_patches(
     )
     residency_on_cpu = "cpu_simd" if kernel is not None else ("cpu_pinned_gpu_bmm" if on_gpu else "cpu_pytorch")
     layers: list[_OffloadedLayer] = []
+    gpu_modules: list[QuantizedExperts] = []
     gpu_layers = 0
+    patched_gpu_layers = 0
     layer_residency: dict[str, str] = {}
     parents = {id(child): module for module in model.modules() for child in module.children()}
     for name, mod in list(model.named_modules()):
@@ -508,6 +514,11 @@ def install_hybrid_cpu_moe_patches(
         if mod.matrices()[0].device.type != "cpu":
             gpu_layers += 1
             layer_residency[name] = "gpu"
+            if max_cuda_batch_tokens is not None:
+                mod._edama_max_cuda_tokens = eff_cuda_tokens
+                gpu_modules.append(mod)
+            if cuda_kernel is not None and mod._cuda_moe_spec() is not None:
+                patched_gpu_layers += 1
             continue
         layer_residency[name] = residency_on_cpu
         layer = _OffloadedLayer(mod, plan)
@@ -518,6 +529,7 @@ def install_hybrid_cpu_moe_patches(
             mixer.forward = layer.mixer_forward
         layers.append(layer)
     model._edama_hybrid_layers = layers
+    model._edama_gpu_moe_modules = gpu_modules
 
     if max_cpu_batch_tokens is None and layers and layers[0].native_ok and on_gpu:
         plan.max_cpu_tokens = _measure_cpu_token_limit(layers[0], model_device)
@@ -525,10 +537,14 @@ def install_hybrid_cpu_moe_patches(
     return {
         "backend": kernel.backend_name if kernel is not None else ("pytorch_gpu_bmm_fallback" if on_gpu else "pytorch_fallback"),
         "kernel_path": str(kernel.path) if kernel is not None else None,
+        "gpu_backend": f"cuda_fused_v{cuda_kernel.version}" if cuda_kernel is not None else "pytorch_fallback",
+        "gpu_kernel_path": str(cuda_kernel.path) if cuda_kernel is not None else None,
         "has_avx2_fma": bool(kernel is not None and kernel.has_avx2_fma),
         "has_multithread": bool(kernel is not None and kernel.has_openmp_or_pool),
         "max_cpu_batch_tokens": plan.max_cpu_tokens,
+        "max_cuda_batch_tokens": eff_cuda_tokens,
         "gpu_moe_layers": gpu_layers,
+        "patched_gpu_layers": patched_gpu_layers,
         "cpu_moe_layers": len(layers),
         "patched_cpu_layers": len(layers),
         "layer_residency": layer_residency,
@@ -536,6 +552,8 @@ def install_hybrid_cpu_moe_patches(
 
 
 def remove_hybrid_cpu_moe_patches(model: nn.Module) -> None:
+    for mod in model.__dict__.pop("_edama_gpu_moe_modules", ()):
+        mod.__dict__.pop("_edama_max_cuda_tokens", None)
     for layer in model.__dict__.pop("_edama_hybrid_layers", ()):
         layer.experts.__dict__.pop("forward", None)
         layer.experts._edama_hybrid_patched = False

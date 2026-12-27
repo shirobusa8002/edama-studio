@@ -17,6 +17,7 @@ from edama_ft.collator import render_prompt_for_inference
 from edama_ft.engram import EdamaEngramSidecar
 from edama_ft.schema import ChatTurn
 from edama_studio.compaction import compact_rp_turns
+from edama_studio.fast_decode import fast_generate, is_fast_decode_enabled
 from edama_studio.kv_cache import HybridPrefixCache, cache_kwarg_name
 
 _THINK_OPEN = "<think>"
@@ -433,7 +434,10 @@ def stream_chat_events(
                         sidecar.reset_state()
                     if prefix_cache is not None:
                         kv_cache_stats[0] = prefix_cache.record_bypass(prompt_len)
-                model.generate(**gen_kwargs)
+                if is_fast_decode_enabled():
+                    fast_generate(model, model.generate, **gen_kwargs)
+                else:
+                    model.generate(**gen_kwargs)
         except BaseException as exc:
             gen_error.append(exc)
         finally:

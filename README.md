@@ -167,6 +167,16 @@ Windows ネイティブでは Linux 専用の `kernels-community/causal-conv1d` 
 - `EngramEdit` の記憶 JSON は `{"edits": [{"system": "...", "prompt": "...", "answer": "..."}]}` だけでも実行できます。`eval_paraphrases` と `unrelated_controls` を省略すると、自動で `edits` と既定の一般知識コントロール 2 件を補完します。
 - Gemini 4 Neon でのキャラ会話合成スクリプトも使う場合は `pip install -e ".[neon]"` を実行します。
 
+#### 推論のオプション
+
+[sora2005-dev さんの PR #1](https://github.com/yebisu0529-ship-it/edama-studio/pull/1) をもとに、GPU での Expert 計算、CUDA Graph による生成、INT4 変換結果の保存を追加しました。いずれも既定では無効です。使う機能の環境変数を起動前に設定します。
+
+- `EDAMA_GPU_MOE_BACKEND=cuda` で GPU 上の 3 値・INT4・W4A8 の Expert をまとめて計算します。初回は同梱の CUDA ソースを `nvcc` と C++ コンパイラでビルドします。Windows では Visual Studio の C++ ビルドツールも使います。ビルドできない環境や対象外の入力では従来の計算を使います。`/api/status` の `hybrid_engine.gpu_backend` と `patched_gpu_layers` で選択された実装と対象層数を確認できます。丸めや加算順の違いで、同じプロンプトやシードでも標準版と文章が変わることがあります。
+- `EDAMA_GPU_MOE_BACKEND=cuda` と `EDAMA_FAST_DECODE=1` を併用すると、対応するモデルで 1 トークンずつ生成する際に CUDA Graph を使います。初回はグラフの準備に時間と VRAM を使います。CPU に一部の層を置く構成にも対応しています。生成上限が 1 トークンの場合や Engram の記憶に対する Attention が有効な場合などは標準の生成処理を使います。
+- `EDAMA_INT4_CACHE=1` で、BF16 の重みを読み込み中に INT4 に変換したときだけ、その結果をユーザー別のキャッシュに保存します。小説版 31B では 1 モデルあたり約 18 GiB の空き領域に加え、保存時に 2 GiB の余裕が必要です。保存先は通常 `~/.cache/edama-studio/int4-cache/` です。Linux で `XDG_CACHE_HOME` が絶対パスならその下の `edama-studio/int4-cache/` に置きます。重みの変更やキャッシュの破損を検出すると元のモデルを読み直します。配布済みの 3 値版・W4A8 版・GGUF 版には使いません。
+
+設定を外して再起動すると標準の動作に戻ります。キャッシュのファイルは残ります。
+
 ### 2. 起動
 
 8 GiB GPU で厳密 3 値化モデルを自動プリロードしてブラウザを開く例です。
@@ -239,8 +249,7 @@ CUDA_VISIBLE_DEVICES=-1 pytest tests/                                           
 CUDA_VISIBLE_DEVICES=0 pytest tests/test_routed_experts.py tests/test_loaders.py   # GPU を使う試験
 ```
 
-- CPU の試験は WSL2 で `104 passed, 12 skipped`、Windows で `105 passed, 11 skipped` です。skip は GPU が必要な試験と、WSL2 側に `cargo` が無いための Rust の試験です。
-- GPU の試験は WSL2 と Windows の両方で `30 passed` です。
+GPU 用の追加テストは `CUDA_VISIBLE_DEVICES=0 pytest tests/test_cuda_moe.py tests/test_fast_decode_and_hotswap.py` で実行します。CUDA カーネルの検証には対象 GPU に対応した `nvcc` が必要です。キャッシュの生成・再利用・破損時の動作は `pytest tests/test_int4_cache.py` で検証できます。
 
 ---
 

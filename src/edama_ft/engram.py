@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import weakref
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -577,6 +578,28 @@ def _unwrap_backbone(model: nn.Module) -> nn.Module:
     raise ValueError(f"Could not locate embeddings/layers on {type(model).__name__}")
 
 
+def get_attached_engram_sidecar(model: nn.Module) -> EdamaEngramSidecar | None:
+    try:
+        backbone = _unwrap_backbone(model)
+    except ValueError:
+        return None
+    ref = backbone.__dict__.get("_edama_active_sidecar_ref")
+    sidecar = ref() if callable(ref) else None
+    return sidecar if isinstance(sidecar, EdamaEngramSidecar) else None
+
+
+def has_active_engram_attention(sidecar: EdamaEngramSidecar) -> bool:
+    if sidecar._session.mem_keys:
+        return True
+    grad_on = torch.is_grad_enabled() and sidecar.training
+    for layer in sidecar.layers.values():
+        if grad_on and layer.attn_scale.requires_grad:
+            return True
+        if float(layer.attn_scale.detach().abs().item()) > 0.0:
+            return True
+    return False
+
+
 class EngramAttachment:
     """Non-invasive forward hooks attaching EdamaEngramSidecar onto NemotronHForCausalLM."""
 
@@ -588,6 +611,9 @@ class EngramAttachment:
         if getattr(self._backbone, "_edama_engram_attached", False):
             raise RuntimeError("EdamaEngramSidecar is already attached to this backbone.")
         self._backbone._edama_engram_attached = True
+        # Store a weakref in __dict__ so nn.Module.__setattr__ never registers the sidecar in state_dict or parameters.
+        self._backbone.__dict__["_edama_active_sidecar_ref"] = weakref.ref(sidecar)
+        self._backbone.__dict__.pop("_edama_static_runner", None)
         backbone = self._backbone
 
         def embed_hook(_mod, args, _output):
@@ -635,6 +661,8 @@ class EngramAttachment:
             h.remove()
         self._handles.clear()
         self._backbone._edama_engram_attached = False
+        self._backbone.__dict__.pop("_edama_active_sidecar_ref", None)
+        self._backbone.__dict__.pop("_edama_static_runner", None)
         self.sidecar.reset_state()
 
     def __enter__(self) -> EngramAttachment:

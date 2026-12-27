@@ -13,6 +13,13 @@ from huggingface_hub import snapshot_download
 from transformers import AutoConfig, AutoModelForCausalLM
 from transformers.activations import ACT2FN
 
+from edama_ft.int4_cache import (
+    build_cache_fingerprint,
+    build_expected_layout,
+    is_int4_cache_enabled,
+    try_load_int4_cache,
+    try_save_int4_cache,
+)
 from edama_ft.routed_experts import QuantizedExperts, pinned_empty
 
 _SAFETENSORS_DTYPES: dict[str, torch.dtype] = {
@@ -384,35 +391,68 @@ def load_compact_edama_model(
         loaded_slots[layer_idx] = set()
 
     shards = _list_checkpoint_shards(model_dir)
-    for shard_idx, shard_path in enumerate(shards, start=1):
-        for raw_key, raw_tensor in _iter_safetensors_sequential(shard_path):
-            norm_key = "model." + raw_key[len("backbone.") :] if raw_key.startswith("backbone.") else raw_key
-            m_single = EXPERT_SINGLE_RE.match(norm_key)
-            if m_single:
-                l_idx = int(m_single.group("layer"))
-                e_idx = int(m_single.group("expert"))
-                proj = m_single.group("proj")
-                if l_idx in experts_by_layer:
-                    experts_by_layer[l_idx].load_expert_weight(e_idx, proj, raw_tensor, quant_dev)
-                    loaded_slots[l_idx].add((e_idx, proj))
-                del raw_tensor
-                continue
-            m_packed = EXPERT_PACKED_RE.match(norm_key)
-            if m_packed:
-                l_idx = int(m_packed.group("layer"))
-                proj = m_packed.group("proj")
-                if l_idx in experts_by_layer:
-                    for e_idx in range(raw_tensor.shape[0]):
-                        experts_by_layer[l_idx].load_expert_weight(e_idx, proj, raw_tensor[e_idx], quant_dev)
+    cache_enabled = is_int4_cache_enabled()
+    cache_layout = None
+    cache_fingerprint = None
+    cache_hit = False
+    if cache_enabled:
+        try:
+            cache_layout = build_expected_layout(model, experts_by_layer, config, FP32_STRICT_SUFFIXES)
+            cache_fingerprint = build_cache_fingerprint(
+                model_dir, shards, config, group_size, cache_layout, FP32_STRICT_SUFFIXES
+            )
+            cache_hit = try_load_int4_cache(
+                model,
+                experts_by_layer,
+                loaded_slots,
+                model_dir,
+                shards,
+                config,
+                group_size,
+                target_dev,
+                FP32_STRICT_SUFFIXES,
+                _set_nested_tensor,
+                layout=cache_layout,
+                fingerprint=cache_fingerprint,
+            )
+        except Exception as exc:
+            print(f"[compact-moe] INT4 cache setup skipped ({exc}); falling back to shard streaming", flush=True)
+            cache_layout = None
+            cache_fingerprint = None
+            cache_hit = False
+
+    non_expert_keys: list[str] = []
+    if not cache_hit:
+        for shard_idx, shard_path in enumerate(shards, start=1):
+            for raw_key, raw_tensor in _iter_safetensors_sequential(shard_path):
+                norm_key = "model." + raw_key[len("backbone.") :] if raw_key.startswith("backbone.") else raw_key
+                m_single = EXPERT_SINGLE_RE.match(norm_key)
+                if m_single:
+                    l_idx = int(m_single.group("layer"))
+                    e_idx = int(m_single.group("expert"))
+                    proj = m_single.group("proj")
+                    if l_idx in experts_by_layer:
+                        experts_by_layer[l_idx].load_expert_weight(e_idx, proj, raw_tensor, quant_dev)
                         loaded_slots[l_idx].add((e_idx, proj))
+                    del raw_tensor
+                    continue
+                m_packed = EXPERT_PACKED_RE.match(norm_key)
+                if m_packed:
+                    l_idx = int(m_packed.group("layer"))
+                    proj = m_packed.group("proj")
+                    if l_idx in experts_by_layer:
+                        for e_idx in range(raw_tensor.shape[0]):
+                            experts_by_layer[l_idx].load_expert_weight(e_idx, proj, raw_tensor[e_idx], quant_dev)
+                            loaded_slots[l_idx].add((e_idx, proj))
+                    del raw_tensor
+                    continue
+                _set_nested_tensor(model, norm_key, raw_tensor, target_dev)
+                non_expert_keys.append(norm_key)
                 del raw_tensor
-                continue
-            _set_nested_tensor(model, norm_key, raw_tensor, target_dev)
-            del raw_tensor
-        if target_dev.type == "cuda":
-            torch.cuda.empty_cache()
-        if len(shards) > 1:
-            print(f"[compact-moe] streamed shard {shard_idx}/{len(shards)}: {shard_path.name}", flush=True)
+            if target_dev.type == "cuda":
+                torch.cuda.empty_cache()
+            if len(shards) > 1:
+                print(f"[compact-moe] streamed shard {shard_idx}/{len(shards)}: {shard_path.name}", flush=True)
 
     if config.tie_word_embeddings and model.lm_head.weight.is_meta:
         model.tie_weights()
@@ -430,6 +470,20 @@ def load_compact_edama_model(
     for p in model.parameters():
         p.requires_grad_(False)
 
+    if cache_enabled and not cache_hit and cache_layout is not None:
+        try_save_int4_cache(
+            model,
+            experts_by_layer,
+            non_expert_keys,
+            model_dir,
+            shards,
+            config,
+            group_size,
+            FP32_STRICT_SUFFIXES,
+            layout=cache_layout,
+            expected_fingerprint=cache_fingerprint,
+        )
+
     info: dict[str, Any] = {
         "mode": "int4_moe_compact",
         "model_dir": str(model_dir),
@@ -441,6 +495,8 @@ def load_compact_edama_model(
         "gpu_moe_layers": len(gpu_moe_set) if target_dev.type == "cuda" else 0,
         "cpu_moe_layers": len(moe_layer_ids) - (len(gpu_moe_set) if target_dev.type == "cuda" else 0),
         "total_moe_layers": len(moe_layer_ids),
+        "int4_cache_enabled": cache_enabled,
+        "loaded_from_int4_cache": cache_hit,
     }
     model._compact_moe_info = info
     extra = (
