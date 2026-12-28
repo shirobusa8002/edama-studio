@@ -20,6 +20,7 @@
       <button class="tab active" data-tab="novel" role="tab" aria-selected="true">小説執筆スタジオ</button>
       <button class="tab" data-tab="rp" role="tab" aria-selected="false">キャラRP・Engramスタジオ</button>
       <button class="tab" data-tab="engine" role="tab" aria-selected="false">エンジン設定・OpenAI API</button>
+      <button class="tab" data-tab="cache" role="tab" aria-selected="false">モデルキャッシュ管理</button>
     </nav>
 
     <div class="telemetry">
@@ -365,7 +366,31 @@
         </div>
       </div>
     </section>
+    <section id="tab-cache" class="tab-panel">
+      <div class="card cache-panel">
+        <div class="row-between">
+          <h2 class="section-title">モデルキャッシュ管理</h2>
+          <button id="btn-cache-refresh" class="btn btn-ghost" type="button">一覧を更新</button>
+        </div>
+        <p class="hint">Hugging Face のモデルキャッシュを管理します。モデル全体、未完了ファイル、または対応環境では GGUF ファイルを個別に削除できます。</p>
+        <p class="hint">このキャッシュは他のアプリとも共有される場合があります。LM Studio のモデルは対象外です。</p>
+        <p id="cache-location" class="hint"></p>
+        <p id="cache-status" class="hint" aria-live="polite"></p>
+        <div id="cache-models" class="cache-list"></div>
+      </div>
+    </section>
   </main>
+
+  <dialog id="cache-confirm" class="cache-dialog" aria-labelledby="cache-confirm-title">
+    <h2 id="cache-confirm-title" class="card-title">キャッシュを削除しますか？</h2>
+    <p id="cache-confirm-name" class="cache-confirm-name"></p>
+    <p id="cache-confirm-size" class="hint"></p>
+    <p class="hint">削除すると再利用には再ダウンロードが必要です。他のアプリでも同じキャッシュを使用・ダウンロードしている場合があります。</p>
+    <div class="row-gap">
+      <button id="btn-cache-cancel" type="button" class="btn btn-ghost">キャンセル</button>
+      <button id="btn-cache-delete" type="button" class="btn btn-danger">削除する</button>
+    </div>
+  </dialog>
 
   <!-- HOW-TO MODAL -->
   <div id="howto-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="howto-title">

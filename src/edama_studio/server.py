@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import ipaddress
 import mimetypes
 import socket
 import threading
@@ -24,6 +25,7 @@ from edama_studio.compaction import (
 from edama_studio.generation import SamplingParams, ThinkContentSplitter, collect_chat_completion, stream_chat_events
 from edama_studio.presets import list_presets_payload
 from edama_studio.lmstudio import LMStudioError
+from edama_studio.model_cache import CacheConflict
 from edama_studio.runtime import DEFAULT_HEADROOM_GIB, RuntimeManager, RuntimeState
 
 _PKG_DIR = Path(__file__).resolve().parent
@@ -133,6 +135,24 @@ def create_studio_server(
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "Invalid local origin"})
             return False
 
+        def _cache_request_allowed(self) -> bool:
+            """Cache deletion is local and same-origin even when the general API allows CORS."""
+            port = self.server.server_address[1]
+            host = self.headers.get("Host", "").lower()
+            origin = self.headers.get("Origin")
+            try:
+                local_client = ipaddress.ip_address(self.client_address[0]).is_loopback
+                valid_host = host in (f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}")
+                parsed = urlsplit(origin) if origin else None
+                valid_origin = parsed is None or (parsed.scheme == "http" and parsed.netloc.lower() == host
+                                                  and not parsed.path and not parsed.query and not parsed.fragment)
+            except ValueError:
+                local_client = valid_host = valid_origin = False
+            if local_client and valid_host and valid_origin:
+                return True
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "キャッシュ管理はこの端末からのみ利用できます。"})
+            return False
+
         def _send_json(self, status: int, obj: Any) -> None:
             body = _json_bytes(obj)
             self.send_response(status)
@@ -236,6 +256,16 @@ def create_studio_server(
             if path == "/api/downloads":
                 self._send_json(HTTPStatus.OK, manager.downloads.status())
                 return
+            if path == "/api/model-cache":
+                if not self._cache_request_allowed():
+                    return
+                try:
+                    result = manager.model_cache.list_models()
+                except (OSError, ValueError) as exc:
+                    self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"キャッシュを読み取れません: {exc}"})
+                    return
+                self._send_json(HTTPStatus.OK, result)
+                return
             if path == "/api/lmstudio/models":
                 from edama_studio import lmstudio
                 try:
@@ -295,6 +325,36 @@ def create_studio_server(
                 return
 
             try:
+                if path in ("/api/model-cache/plan", "/api/model-cache/delete"):
+                    if not self._cache_request_allowed():
+                        return
+                    if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+                        self._send_json(HTTPStatus.UNSUPPORTED_MEDIA_TYPE, {"error": "JSON 形式で指定してください。"})
+                        return
+                    try:
+                        if path.endswith("/plan"):
+                            result = manager.model_cache.plan(body)
+                        else:
+                            if not manager._gen_lock.acquire(blocking=False):
+                                raise CacheConflict("モデルの読み込み・生成中は削除できません。")
+                            try:
+                                with manager.downloads._lock, manager.model_cache._lock:
+                                    if manager.downloads._process is not None:
+                                        raise CacheConflict("ダウンロード中は削除できません。完了または中止してからお試しください。")
+                                    if any(job.status == "running" for job in manager.jobs.values()):
+                                        raise CacheConflict("学習中は削除できません。学習の完了後にお試しください。")
+                                    result = manager.model_cache.delete(str(body.get("token", "")),
+                                        protected_dir=manager.resolved_model_dir, protected_model_id=manager.model_id)
+                            finally:
+                                manager._gen_lock.release()
+                    except ValueError as exc:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                        return
+                    except CacheConflict as exc:
+                        self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                        return
+                    self._send_json(HTTPStatus.OK, result)
+                    return
                 if path == "/api/downloads/files":
                     from edama_studio.downloads import list_gguf
                     try:
@@ -419,11 +479,12 @@ def create_studio_server(
                     self._send_json(HTTPStatus.OK, res)
                     return
                 if path == "/api/characters/train-lora":
-                    job = manager.start_lora_training_job(
-                        str(body.get("slug", "character")),
-                        lora_loops=int(body.get("lora_loops", 3)),
-                        max_steps=int(body.get("max_steps", 120)),
-                    )
+                    with manager.model_cache._lock:
+                        job = manager.start_lora_training_job(
+                            str(body.get("slug", "character")),
+                            lora_loops=int(body.get("lora_loops", 3)),
+                            max_steps=int(body.get("max_steps", 120)),
+                        )
                     self._send_json(HTTPStatus.OK, job)
                     return
                 if path == "/api/rp/engram-edit":

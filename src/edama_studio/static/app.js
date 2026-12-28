@@ -553,7 +553,10 @@
 
   async function init() {
     document.querySelectorAll(".tab").forEach((b) => {
-      b.addEventListener("click", () => switchTab(b.dataset.tab));
+      b.addEventListener("click", () => {
+        switchTab(b.dataset.tab);
+        if (b.dataset.tab === "cache") refreshModelCache();
+      });
     });
 
     const origin = window.location.origin;
@@ -574,6 +577,93 @@
     }
     state.novelTemplates = presetsData.novel_templates || [];
     renderPresets();
+
+    let cachePlan = null;
+    const cacheSize = (n) => n == null ? "不明" : n >= 1024 ** 3 ? `${(n / 1024 ** 3).toFixed(2)} GiB` : `${(n / 1024 ** 2).toFixed(1)} MiB`;
+    async function confirmCacheDelete(selection) {
+      try {
+        const plan = await apiJson("/api/model-cache/plan", { method: "POST", body: JSON.stringify(selection) });
+        cachePlan = plan;
+        $("cache-confirm-name").textContent = plan.filename ? `${plan.repo_id} / ${plan.filename}${plan.revision ? ` (${plan.revision.slice(0, 12)})` : "（未完了）"}` : `${plan.repo_id} の全バージョン`;
+        $("cache-confirm-size").textContent = `解放できる容量の推定: ${cacheSize(plan.reclaimable_bytes)}`;
+        $("cache-confirm").showModal();
+      } catch (err) { showToast(`キャッシュ確認エラー: ${err.message}`, 6000); }
+    }
+    async function refreshModelCache() {
+      $("cache-status").textContent = "キャッシュを確認しています…";
+      try {
+        const data = await apiJson("/api/model-cache");
+        $("cache-location").textContent = `保存先: ${data.cache_dir}`;
+        $("cache-status").textContent = data.models.length ? `${data.models.length} 件のモデル${data.warnings ? `（読み取れない項目 ${data.warnings} 件）` : ""}` : data.warnings ? `読み取れない項目が ${data.warnings} 件あります。` : "モデルキャッシュはありません。";
+        const list = $("cache-models");
+        list.replaceChildren();
+        for (const model of data.models) {
+          const card = document.createElement("article");
+          card.className = "cache-model";
+          const heading = document.createElement("div");
+          heading.className = "row-between";
+          const title = document.createElement("strong");
+          title.textContent = model.repo_id;
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "btn btn-danger btn-sm";
+          button.textContent = "モデル全体を削除";
+          button.addEventListener("click", () => confirmCacheDelete({ repo_id: model.repo_id, kind: "repo" }));
+          heading.appendChild(title);
+          if (model.can_delete_repo) heading.appendChild(button);
+          const meta = document.createElement("p");
+          meta.className = "hint";
+          meta.textContent = `モデルの合計 ${cacheSize(model.size_bytes)} · 解放見込み ${cacheSize(model.reclaimable_bytes)} · ${model.revisions} バージョン · ${model.files} ファイル`;
+          card.append(heading, meta);
+          for (const file of model.gguf_files) {
+            const row = document.createElement("div");
+            row.className = "row-between cache-file";
+            const label = document.createElement("span");
+            label.textContent = `${file.filename} · ${cacheSize(file.size_bytes)} · ${file.revision.slice(0, 12)}`;
+            const remove = document.createElement("button");
+            remove.type = "button";
+            remove.className = "btn btn-ghost btn-sm";
+            remove.textContent = "この GGUF を削除";
+            remove.addEventListener("click", () => confirmCacheDelete({ repo_id: model.repo_id, kind: "file", revision: file.revision, filename: file.filename }));
+            row.append(label, remove);
+            card.appendChild(row);
+          }
+          for (const file of model.partial_files) {
+            const row = document.createElement("div");
+            row.className = "row-between cache-file";
+            const label = document.createElement("span");
+            label.textContent = `未完了: ${file.filename} · ${cacheSize(file.size_bytes)}`;
+            const remove = document.createElement("button");
+            remove.type = "button";
+            remove.className = "btn btn-ghost btn-sm";
+            remove.textContent = "未完了ファイルを削除";
+            remove.addEventListener("click", () => confirmCacheDelete({ repo_id: model.repo_id, kind: "partial", filename: file.filename }));
+            row.append(label, remove);
+            card.appendChild(row);
+          }
+          list.appendChild(card);
+        }
+      } catch (err) { $("cache-status").textContent = `一覧を取得できません: ${err.message}`; }
+    }
+    $("btn-cache-refresh").addEventListener("click", refreshModelCache);
+    $("btn-cache-cancel").addEventListener("click", () => { cachePlan = null; $("cache-confirm").close(); });
+    $("cache-confirm").addEventListener("cancel", () => { cachePlan = null; });
+    $("btn-cache-delete").addEventListener("click", async () => {
+      if (!cachePlan) return;
+      $("btn-cache-delete").disabled = true;
+      try {
+        const result = await apiJson("/api/model-cache/delete", { method: "POST", body: JSON.stringify({ token: cachePlan.token }) });
+        $("cache-confirm").close();
+        showToast(`削除しました（解放見込み ${cacheSize(result.estimated_freed_bytes)}）`, 5000);
+      } catch (err) {
+        $("cache-confirm").close();
+        showToast(`削除エラー: ${err.message}`, 7000);
+      } finally {
+        cachePlan = null;
+        $("btn-cache-delete").disabled = false;
+        await refreshModelCache();
+      }
+    });
 
     async function refreshLmStudioModels() {
       const select = $("lmstudio-model");

@@ -755,3 +755,12 @@ select:focus {
   margin-top: 0.75rem;
   accent-color: var(--accent, #9569d2);
 }
+
+.cache-panel { max-width: 1050px; margin: 0 auto; }
+.cache-list { display: grid; gap: 12px; margin-top: 16px; }
+.cache-model { border: 1px solid var(--border); border-radius: 8px; padding: 14px; overflow-wrap: anywhere; }
+.cache-model .row-between { flex-wrap: wrap; gap: 8px; }
+.cache-file { padding: 8px 0; border-top: 1px solid var(--border); font-size: 12px; }
+.cache-dialog { border: 1px solid var(--border); border-radius: 10px; padding: 24px; max-width: 560px; width: calc(100% - 32px); color: var(--ink); background: var(--surface); }
+.cache-dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
+.cache-confirm-name { overflow-wrap: anywhere; font-weight: 700; }
