@@ -158,6 +158,9 @@ def main() -> int:
                         print("Hybrid:", metrics)
                         assert metrics["predictions"] > 0 and metrics["fallbacks"] == 0
                         assert metrics["loaded_layers"] == metrics["planned_layers"] == len(compiled)
+                        events_enabled = env.get("EDAMA_METAL_EVENTS") != "0" and "GGML_METAL_SHARED_BUFFERS_DISABLE" not in env
+                        expected_handoffs = metrics["predictions"] if events_enabled else 0
+                        assert metrics["metal_handoffs"] == expected_handoffs, metrics
                     unloaded = post("/api/unload", {})
                     assert unloaded["upstream_openai_url"] is None and not unloaded["apple_hybrid"]
                     with socket.socket() as probe:

@@ -2,21 +2,68 @@
 +++ b/src/models/nemotron-h.cpp
 @@ -1,0 +2 @@
 +#include "edama.h"
-@@ -306,0 +308,4 @@
+@@ -306,0 +308,8 @@
 +        auto expert = edama_layer(il, cur, model.layers[il].ffn_up_shexp, model.layers[il].ffn_down_shexp);
-+        if (expert) {
++        auto metal = edama_backend(expert, sched);
++        if (metal) {
++            cur = ggml_map_custom1_inplace(ctx0, cur, edama_signal, 1, expert);
++            ggml_backend_sched_set_tensor_backend(sched, cur, metal);
++        } else if (expert) {
 +            cur = ggml_map_custom1(ctx0, cur, edama_start, 1, expert);
 +        }
-@@ -336 +341,4 @@
+@@ -336 +345,9 @@
 -        ggml_tensor * ffn_shexp = build_ffn(inp_emb,
-+        if (expert) {
++        if (metal) {
++            auto shared = ggml_map_custom1(ctx0, inp_emb, edama_wait, 1, expert);
++            ggml_backend_sched_set_tensor_backend(sched, shared, metal);
++            cur = ggml_add(ctx0, moe_out, shared);
++            ggml_backend_sched_set_tensor_backend(sched, cur, metal);
++        } else if (expert) {
 +            cur = ggml_map_custom2(ctx0, moe_out, inp_emb, edama_join, 1, expert);
 +        } else {
 +            ggml_tensor * ffn_shexp = build_ffn(inp_emb,
-@@ -342 +350 @@
+@@ -342,3 +359,4 @@
 -        cb(ffn_shexp, "ffn_shexp", il);
-+            cb(ffn_shexp, "ffn_shexp", il);
-@@ -344 +352,2 @@
+-
 -        cur = ggml_add(ctx0, moe_out, ffn_shexp);
++            cb(ffn_shexp, "ffn_shexp", il);
++
 +            cur = ggml_add(ctx0, moe_out, ffn_shexp);
 +        }
+--- a/ggml/src/ggml-metal/ggml-metal-device.m
++++ b/ggml/src/ggml-metal/ggml-metal-device.m
+@@ -0,0 +1 @@
++#include "edama-metal.h"
+@@ -1667,0 +1669,2 @@
++        case GGML_OP_MAP_CUSTOM1:
++            return edama_metal_op(op);
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -0,0 +1 @@
++#include "edama-metal.h"
+@@ -481,0 +483,4 @@
++    }
++
++    for (int i = 0; i < gf->n_nodes; ++i) {
++        if (gf->nodes[i]->op == GGML_OP_MAP_CUSTOM1) edama_metal_reserve(gf->nodes[i]);
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -0,0 +1 @@
++#include "edama-metal.h"
+@@ -44,0 +46 @@
++        this->cmd_buf         = cmd_buf;
+@@ -103,0 +106 @@
++    ggml_metal_cmd_buf_t cmd_buf;
+@@ -551,0 +555,12 @@
++    auto node = ctx->node(idx);
++    if (node->op == GGML_OP_MAP_CUSTOM1 && edama_metal_op(node)) {
++        if (node->flags & GGML_TENSOR_FLAG_COMPUTE) {
++            ggml_metal_encoder_end_encoding(ctx->enc);
++            ggml_metal_encoder_free(ctx->enc);
++            ggml_mem_ranges_reset(ctx->mem_ranges);
++            auto bid = ggml_metal_get_buffer_id(node);
++            edama_metal_encode(node, ctx->cmd_buf, bid.metal, bid.offs);
++            ctx->enc = ggml_metal_encoder_init(ctx->cmd_buf, ctx->use_concurrency);
++        }
++        return 1;
++    }

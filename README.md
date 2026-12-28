@@ -191,6 +191,8 @@ open 'dist/Edama Studio.app'
 
 ANE モードは単一ファイルの Nemotron-H MoE、共有 Expert が Q8_0 の 2688 → 3712 → 2688、ReLU² の構成が対象です。プロンプトの一括処理では従来の GGML 計算を使います。1 トークン時は共有 Expert を FP16 の Core ML モデルに渡し、選択型 Expert の計算と並行して進め、最後に出力を加算します。Core ML が ANE を優先する計算計画を確認しますが、実行デバイスの決定は Core ML が行います。推論回数は Core ML 呼び出し成功数です。予測失敗や非有限値を検出した層では CPU 計算に切り替えます。精度差で生成文が変化することがあります。
 
+Apple Silicon の共有メモリを使用できるときは、Metal の共有イベントで入力の準備を Core ML に通知します。選択型 Expert の出力は GPU に残し、共有 Expert の結果が必要になる箇所で待ち合わせて GPU 上で加算します。共有イベントを利用できない場合は従来の CPU 経由で処理します。比較や切り分けには起動時に `EDAMA_METAL_EVENTS=0` を設定してください。`/api/status` の `apple_hybrid.metal_handoffs` は共有イベントを経由した層の累計処理回数です。実際の ANE 使用率は表しません。
+
 コンパイル結果は `Work/apple-hybrid-cache/` に格納し、共有重み・macOS・Core ML Tools のバージョンに基づいて再利用します。Edama 31B の 23 層では約 0.9 GiB です。Hugging Face のキャッシュ削除とは独立しています。不要な場合はアプリ終了後にこのフォルダを削除できます。
 
 `POST /api/load` では次のように指定します。`GET /api/status` の `apple_hybrid` に測定値、採用モード、Core ML の層数と呼び出し回数が出ます。

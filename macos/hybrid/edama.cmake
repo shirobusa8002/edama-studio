@@ -1,5 +1,6 @@
 set(edama "${CMAKE_CURRENT_LIST_DIR}/edama.mm")
 target_sources(llama PRIVATE "${edama}")
 set_source_files_properties("${edama}" PROPERTIES LANGUAGE CXX SKIP_UNITY_BUILD_INCLUSION ON COMPILE_OPTIONS "-x;objective-c++;-fobjc-arc;-std=c++17")
-target_include_directories(llama PRIVATE "${CMAKE_CURRENT_LIST_DIR}")
-target_link_libraries(llama PRIVATE "-framework Foundation" "-framework CoreML")
+target_include_directories(llama PRIVATE "${CMAKE_CURRENT_LIST_DIR}" "${CMAKE_CURRENT_SOURCE_DIR}/../ggml/src")
+target_include_directories(ggml-metal PRIVATE "${CMAKE_CURRENT_LIST_DIR}")
+target_link_libraries(llama PRIVATE "-framework Foundation" "-framework CoreML" "-framework Metal")
