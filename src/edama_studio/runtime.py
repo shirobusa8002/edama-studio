@@ -131,6 +131,7 @@ class RuntimeManager:
         self.prefix_cache = HybridPrefixCache(self.kv_cache_config)
         self.epoch_store = EpochAnchorStore()
         self.gguf_server = None
+        self.apple_hybrid: dict[str, Any] = {}
         self.upstream_openai_url: str | None = None
         self.upstream_provider: str | None = None
         self.upstream_model_id: str | None = None
@@ -242,6 +243,7 @@ class RuntimeManager:
             self.lora_path = None
             self.engram_path = None
             self.hybrid_info = {}
+            self.apple_hybrid = {}
             self._layer_map = []
             self.prefix_cache.invalidate()
             gc.collect()
@@ -267,9 +269,14 @@ class RuntimeManager:
         max_cpu_batch_tokens: int | None = None,
         use_ane: bool = False,
         lm_studio_model: str | None = None,
+        apple_mode: str = "standard",
+        apple_cpu_layers: int = 4,
     ) -> dict[str, Any]:
         if not lm_studio_model and model_id_or_path.strip().lower().endswith(".gguf"):
-            return self.load_gguf(model_id_or_path, cpu_only or self.cpu_only, cpu_moe_threads)
+            return self.load_gguf(model_id_or_path, cpu_only or self.cpu_only, cpu_moe_threads,
+                                  apple_mode, apple_cpu_layers)
+        if apple_mode != "standard":
+            raise ValueError("Apple Silicon Hybrid Engine にはローカル GGUF ファイルを指定してください。")
         preset = get_preset(model_id_or_path)
         gguf_ref = model_id_or_path.strip().lower().endswith("-gguf")
         if lm_studio_model or gguf_ref or (preset is not None and preset.runtime == "gguf_external"):
@@ -377,16 +384,27 @@ class RuntimeManager:
                 self.last_error = str(exc)
             raise
 
-    def load_gguf(self, value: str, cpu_only: bool, threads: int | None) -> dict[str, Any]:
+    def load_gguf(self, value: str, cpu_only: bool, threads: int | None,
+                  mode: str = "standard", layers: int = 4) -> dict[str, Any]:
+        from edama_studio import apple_hybrid
         from edama_studio.gguf import GGUFServer, executable, validate_file
 
+        def publish(data):
+            with self._lock:
+                self.apple_hybrid = data
+
+        apple_hybrid.validate_options(mode, layers, cpu_only)
         path = validate_file(value)
         binary = executable()
         with self._lock:
             self.unload_model()
             self.state = RuntimeState.LOADING
         try:
-            server = GGUFServer(binary, path, cpu_only=cpu_only, threads=threads)
+            if mode == "standard":
+                server = GGUFServer(binary, path, cpu_only=cpu_only, threads=threads)
+            else:
+                server = apple_hybrid.launch(binary, path, threads, mode, layers,
+                                             self.work_dir / "apple-hybrid-cache", publish)
         except Exception as exc:
             with self._lock:
                 self.state = RuntimeState.ERROR
@@ -887,7 +905,9 @@ class RuntimeManager:
     def get_status(self) -> dict[str, Any]:
         with self._lock:
             if self.gguf_server is not None and self.gguf_server.process.poll() is not None:
+                self.gguf_server.close()
                 self.gguf_server = None
+                self.apple_hybrid = {}
                 self.upstream_openai_url = self.upstream_provider = self.upstream_model_id = None
                 self.model_id = self.model_format = self.resolved_model_dir = None
                 self.state = RuntimeState.ERROR
@@ -924,6 +944,8 @@ class RuntimeManager:
                 "last_error": self.last_error,
                 "model_id": self.model_id,
                 "model_format": self.model_format,
+                "apple_hybrid": {**self.apple_hybrid,
+                                 **(self.gguf_server.expert_stats() if self.gguf_server else {})},
                 "compute_device": next(self.model.parameters()).device.type if self.model is not None else None,
                 "lora_path": self.lora_path,
                 "lora_loops": loop_ctrl.cfg.num_loops if loop_ctrl is not None else 1,

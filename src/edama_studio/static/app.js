@@ -117,7 +117,54 @@
     });
   }
 
+  const appleLabels = { metal: "GPU 優先", cpu_gpu: "CPU + GPU", gpu_ane: "GPU + ANE", cpu_gpu_ane: "CPU + GPU + ANE" };
+
+  function updateAppleOptions() {
+    const mode = $("apple-mode").value;
+    $("apple-prefix").classList.toggle("hidden", !["cpu_gpu", "cpu_gpu_ane", "auto"].includes(mode));
+    $("apple-guide").textContent = mode === "standard"
+      ? "ローカル GGUF 用です。実行モードを選び「モデルを読み込む」で適用します。"
+      : (mode === "auto" ? "読み込み時に最大 4 構成を順番に測定します。数分かかる場合があります。" : "") +
+        (mode.includes("ane") || mode === "auto"
+          ? "ANE は対応する Nemotron-H MoE のみ。Core ML が実行先を決定します。初回に約 0.9 GiB のキャッシュを作成します。"
+          : "Metal を使用します。CPU 分担では指定範囲の MoE を CPU に配置します。");
+  }
+
+  function renderAppleStatus(st) {
+    const info = st.apple_hybrid || {};
+    const label = appleLabels[info.selected];
+    $("apple-state").textContent = st.state === "error" && info.requested ? st.last_error :
+      label ? [label, info.cpu_moe_prefix ? "先頭 " + info.cpu_moe_prefix + " 層の MoE を CPU に配置" : "",
+        info.planned_layers ? `Core ML ${info.loaded_layers || 0}/${info.planned_layers} 層 · 推論 ${info.predictions || 0} 回 · 代替処理 ${info.fallbacks || 0} 回` : ""].filter(Boolean).join("  /  ")
+        : info.message || "";
+    const results = $("apple-results");
+    results.replaceChildren();
+    const max = Math.max(1, ...Object.values(info.scores || {}));
+    for (const [key, title] of Object.entries(appleLabels)) {
+      const value = info.scores?.[key], error = info.errors?.[key];
+      if (!value && !error) continue;
+      const row = document.createElement("div");
+      row.className = "apple-score";
+      row.textContent = title;
+      if (error) {
+        const detail = document.createElement("span");
+        detail.className = "apple-error";
+        detail.textContent = error;
+        row.append(detail);
+      } else {
+        const bar = document.createElement("progress");
+        bar.max = max;
+        bar.value = value;
+        bar.setAttribute("aria-label", title);
+        row.append(bar, value.toFixed(2) + " tok/s");
+        if (key === info.selected) row.classList.add("selected");
+      }
+      results.appendChild(row);
+    }
+  }
+
   function renderStatus(st) {
+    renderAppleStatus(st);
     state.lastStatus = st;
     const pill = $("state-pill");
     const labelMap = {
@@ -217,6 +264,7 @@
         compaction: st.compaction,
         kv_cache: st.kv_cache,
         hybrid_engine: st.hybrid_engine,
+        apple_hybrid: st.apple_hybrid,
         last_gen_stats: st.last_gen_stats,
         last_error: st.last_error,
       },
@@ -576,6 +624,9 @@
     state.vramTiers = presetsData.vram_tiers || [];
     const initialStatus = await apiJson("/api/status");
     if (initialStatus.gpu?.backend === "mps") {
+      $("apple-panel").classList.remove("hidden");
+      $("apple-mode").addEventListener("change", updateAppleOptions);
+      updateAppleOptions();
       state.vramTiers.push({ id: "experts-cpu", label: "Expert は CPU（GPU 併用）", vram_budget_gib: 0 });
     }
     state.novelTemplates = presetsData.novel_templates || [];
@@ -1015,13 +1066,19 @@
           modelId = files[0].path;
         } catch (err) { return showToast(err.message, 6000); }
       }
-      showToast(!lmModel && /[.]gguf$/i.test(modelId) ? "内蔵 llama.cpp で GGUF を読み込んでいます…" : lmModel ? "LM Studio でモデルを読み込んでいます…" : "モデルを読み込んでいます（初回はダウンロードが発生します）", 6000);
+      const localGGUF = !lmModel && /[.]gguf$/i.test(modelId);
+      const appleMode = localGGUF ? $("apple-mode").value : "standard";
+      if (appleMode !== "standard" && $("eng-cpu-only").checked) return showToast("「CPU のみで実行」を解除してください。");
+      if (localGGUF && !$("apple-prefix").classList.contains("hidden") && !$("apple-layers").reportValidity()) return;
+      showToast(localGGUF ? "内蔵 llama.cpp で GGUF を読み込んでいます…" : lmModel ? "LM Studio でモデルを読み込んでいます…" : "モデルを読み込んでいます（初回はダウンロードが発生します）", 6000);
       $("btn-eng-load").disabled = true;
       try {
         const st = await apiJson("/api/load", {
           method: "POST",
           body: JSON.stringify({
             model_id: modelId,
+            apple_mode: appleMode,
+            apple_cpu_layers: Number($("apple-layers").value || 4),
             vram_budget_gib: tier.vram_budget_gib,
             lora_path: $("eng-lora").value.trim() || null,
             engram_path: $("eng-engram").value.trim() || null,

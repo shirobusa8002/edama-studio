@@ -26,6 +26,8 @@ dependencies = [
 neon = ["google-genai>=1.0.0"]
 ane = ["coremltools>=9.0,<10; platform_system == 'Darwin' and platform_machine == 'arm64'"]
 macos = [
+    "cmake>=3.28,<4; platform_system == 'Darwin'",
+    "ninja>=1.11; platform_system == 'Darwin'",
     "coremltools>=9.0,<10; platform_system == 'Darwin' and platform_machine == 'arm64'",
     "pyinstaller>=6.0,<7; platform_system == 'Darwin' and platform_machine == 'arm64'",
 ]

@@ -64,7 +64,10 @@ def main() -> int:
     parser.add_argument("--ane", action="store_true", help="Also exercise Core ML/ANE with a larger shared expert")
     parser.add_argument("--training", action="store_true", help="Also run one Looped LoRA training step")
     parser.add_argument("--gguf", type=Path, help="Also load a local GGUF with bundled llama.cpp")
+    parser.add_argument("--hybrid", action="store_true", help="Test all four Apple modes with an Edama GGUF")
     args = parser.parse_args()
+    if args.hybrid and not args.gguf:
+        parser.error("--hybrid requires --gguf")
     if args.gguf and (args.ane or args.training):
         parser.error("Run --gguf separately from --ane and --training")
     if args.ane and args.training:
@@ -98,7 +101,7 @@ def main() -> int:
                 def post(route, body):
                     request = urllib.request.Request(base + route, data=json.dumps(body).encode(),
                                                      headers={"Content-Type": "application/json"})
-                    return json.load(urllib.request.urlopen(request, timeout=180))
+                    return json.load(urllib.request.urlopen(request, timeout=600))
 
                 assert b"Edama Studio" in urllib.request.urlopen(base + "/").read()
                 status = post("/api/load", {"model_id": str(model), "use_ane": args.ane})
@@ -117,7 +120,19 @@ def main() -> int:
                 if not args.ane:
                     post("/api/unload", {})
                 if args.gguf:
-                    status = post("/api/load", {"model_id": str(args.gguf.absolute())})
+                    local = {"model_id": str(args.gguf.absolute())}
+                    if args.hybrid:
+                        result = post("/api/load", {**local, "apple_mode": "auto"})["apple_hybrid"]
+                        print("Auto:", result)
+                        assert set(result["scores"]) == {"metal", "cpu_gpu", "gpu_ane", "cpu_gpu_ane"}
+                        assert result["selected"] in result["scores"]
+                        compiled = list((temp / "work" / "apple-hybrid-cache").glob("*/*.mlmodelc"))
+                        stamps = [p.stat().st_mtime_ns for p in compiled]
+                        local.update(apple_mode="cpu_gpu_ane", apple_cpu_layers=4)
+                    status = post("/api/load", local)
+                    if args.hybrid:
+                        assert status["apple_hybrid"]["cpu_moe_prefix"] == 4
+                        assert compiled and stamps == [p.stat().st_mtime_ns for p in compiled]
                     assert status["upstream_provider"] == "gguf" and status["state"] == "ready"
                     endpoint = status["upstream_openai_url"]
                     try:
@@ -138,7 +153,13 @@ def main() -> int:
                             events = [json.loads(line[5:]) for line in response if line.startswith(b"data:")]
                         assert events[-1]["type"] == "done" and events[-1]["content"].strip(), events
                         print(route, events[-1]["content"][:60], events[-1]["stats"]["decode_tok_per_s"], "tok/s")
-                    assert post("/api/unload", {})["upstream_openai_url"] is None
+                    if args.hybrid:
+                        metrics = json.load(urllib.request.urlopen(base + "/api/status"))["apple_hybrid"]
+                        print("Hybrid:", metrics)
+                        assert metrics["predictions"] > 0 and metrics["fallbacks"] == 0
+                        assert metrics["loaded_layers"] == metrics["planned_layers"] == len(compiled)
+                    unloaded = post("/api/unload", {})
+                    assert unloaded["upstream_openai_url"] is None and not unloaded["apple_hybrid"]
                     with socket.socket() as probe:
                         assert probe.connect_ex(("127.0.0.1", urllib.parse.urlsplit(endpoint).port)) != 0
                     print("OK: standalone GGUF generation and unload")

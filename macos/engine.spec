@@ -32,7 +32,7 @@ for package in ("torch", "transformers", "tokenizers", "peft", "accelerate", "sa
 
 a = Analysis(
     [str(root / "macos" / "engine_entry.py")],
-    pathex=[str(root / "src")],
+    pathex=[str(root / "src"), str(root / "build/llama.cpp-b13743/gguf-py")],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,

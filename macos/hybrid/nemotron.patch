@@ -1,0 +1,22 @@
+--- a/src/models/nemotron-h.cpp
++++ b/src/models/nemotron-h.cpp
+@@ -1,0 +2 @@
++#include "edama.h"
+@@ -306,0 +308,4 @@
++        auto expert = edama_layer(il, cur, model.layers[il].ffn_up_shexp, model.layers[il].ffn_down_shexp);
++        if (expert) {
++            cur = ggml_map_custom1(ctx0, cur, edama_start, 1, expert);
++        }
+@@ -336 +341,4 @@
+-        ggml_tensor * ffn_shexp = build_ffn(inp_emb,
++        if (expert) {
++            cur = ggml_map_custom2(ctx0, moe_out, inp_emb, edama_join, 1, expert);
++        } else {
++            ggml_tensor * ffn_shexp = build_ffn(inp_emb,
+@@ -342 +350 @@
+-        cb(ffn_shexp, "ffn_shexp", il);
++            cb(ffn_shexp, "ffn_shexp", il);
+@@ -344 +352,2 @@
+-        cur = ggml_add(ctx0, moe_out, ffn_shexp);
++            cur = ggml_add(ctx0, moe_out, ffn_shexp);
++        }

@@ -158,7 +158,7 @@ bash macos/build_app.sh
 open 'dist/Edama Studio.app'
 ```
 
-ビルドには Xcode Command Line Tools が必要です。初回ビルドでは公式 llama.cpp b13743 の macOS arm64 版を取得し、SHA-256 を検証してサーバー、共有ライブラリ、ライセンスを同梱します。以後は `build/llama-b13743.tar.gz` を再利用します。`dist/Edama Studio.app` が既にある場合は上書きせず終了します。別の出力先は `EDAMA_APP_OUTPUT`、ビルド用 Python は `EDAMA_BUILD_PYTHON` で指定できます。生成されたアプリはローカル用のアドホック署名です。他のMacへの配布には Developer ID 署名と公証が別途必要です。
+ビルドには Xcode Command Line Tools が必要です。`.[macos]` に CMake と Ninja を含めています。初回ビルドでは公式 llama.cpp b13743 の macOS arm64 版を取得し、SHA-256 を検証してサーバー、共有ライブラリ、ライセンスを同梱します。同じタグのソースも SHA-256 を検証して取得し、`macos/hybrid/` の変更を適用して Core ML 対応の `llama-hybrid` をビルドします。以後は `build/llama-b13743.tar.gz` と `build/llama-src.tar.gz` を再利用します。`dist/Edama Studio.app` が既にある場合は上書きせず終了します。別の出力先は `EDAMA_APP_OUTPUT`、ビルド用 Python は `EDAMA_BUILD_PYTHON` で指定できます。生成されたアプリはローカル用のアドホック署名です。他のMacへの配布には Developer ID 署名と公証が別途必要です。
 
 ビルド環境で `.venv/bin/python macos/smoke_test.py 'dist/Edama Studio.app'` を実行すると、小型の検証用モデルを一時生成し、アプリ内エンジンでの読み込みと生成を確認できます。`--ane` を追加すると Core ML 経路、`--training` を追加すると Looped LoRA 学習も検査します。それぞれ別に実行してください。モデルのダウンロードは行いません。
 
@@ -172,7 +172,34 @@ open 'dist/Edama Studio.app'
 - LM Studio で実行したい場合は「LM Studio の保存済みモデル」の「一覧を更新」でモデルを選んで「モデルを読み込む」を押してください。LM Studio のモデル一覧は Hugging Face キャッシュとは別です。
 - 「アンロード」は Edama Studio からの LM Studio 接続を解除します。LM Studio 側のモデルやサーバーは、他のアプリで使っている場合に備えて停止しません。LM Studio で API 認証を有効にしている場合は `LM_API_TOKEN` を環境変数に設定してから Edama Studio を起動してください。
 - アプリを終了すると内部サーバーと実行中の学習・ダウンロードジョブも終了します。OpenAI 互換 API のポートは起動ごとに自動選択され、画面の「エンジン設定・OpenAI API」に表示されます。サーバーはこのMacのループバックアドレスだけで待ち受け、ブラウザからのアクセスは `localhost` / `127.0.0.1` / `::1` のオリジンに限ります。
-- ANE を使う場合は、画面の「Apple Neural Engine を使用」を選んでモデルを読み込みます。Core ML はアプリに同梱されています。
+- PyTorch 版の共有 Expert に Core ML を使う場合は「PyTorch で Apple Neural Engine を使用」を選びます。GGUF には以下の専用設定があります。
+
+##### Apple Silicon Hybrid Engine（GGUF・実験機能）
+
+「エンジン設定・OpenAI API」でローカル GGUF を選び、実行モードを指定して「モデルを読み込む」を押します。初期設定は「標準の llama.cpp」です。LM Studio や外部サーバーには適用されません。「CPU のみ」との併用は標準モードに限ります。
+
+| 実行モード | API の `apple_mode` | 動作 |
+| --- | --- | --- |
+| 標準の llama.cpp | `standard` | 従来の同梱サーバー。測定なし |
+| 自動 | `auto` | 下の 4 構成を順番に測定して選択。利用できない構成は理由を表示 |
+| GPU 優先 | `metal` | 同梱サーバーの標準 Metal 配置。速度比較の基準 |
+| CPU + GPU | `cpu_gpu` | 先頭 N 層の範囲内にある MoE の重みを CPU に配置 |
+| GPU + ANE | `gpu_ane` | 1 トークン生成時の共有 Expert を Core ML で並列実行 |
+| CPU + GPU + ANE | `cpu_gpu_ane` | CPU への MoE 配置と Core ML の並列処理を併用 |
+
+自動モードでは各構成を別プロセスで一つずつ起動し、4 トークンの準備生成後、固定入力で 24 トークンを 2 回生成します。生成速度が GPU 優先の 105% 以下なら GPU 優先を維持します。速度は入力長、メモリの空き、他の処理で変動します。読み込みのたびに比較するため数分かかることがあります。結果を見て次回から手動指定もできます。CPU 分担の N は `apple_cpu_layers`（1～52、初期値 4）です。MoE の個数ではなく、モデル先頭から数える範囲です。
+
+ANE モードは単一ファイルの Nemotron-H MoE、共有 Expert が Q8_0 の 2688 → 3712 → 2688、ReLU² の構成が対象です。プロンプトの一括処理では従来の GGML 計算を使います。1 トークン時は共有 Expert を FP16 の Core ML モデルに渡し、選択型 Expert の計算と並行して進め、最後に出力を加算します。Core ML が ANE を優先する計算計画を確認しますが、実行デバイスの決定は Core ML が行います。推論回数は Core ML 呼び出し成功数です。予測失敗や非有限値を検出した層では CPU 計算に切り替えます。精度差で生成文が変化することがあります。
+
+コンパイル結果は `Work/apple-hybrid-cache/` に格納し、共有重み・macOS・Core ML Tools のバージョンに基づいて再利用します。Edama 31B の 23 層では約 0.9 GiB です。Hugging Face のキャッシュ削除とは独立しています。不要な場合はアプリ終了後にこのフォルダを削除できます。
+
+`POST /api/load` では次のように指定します。`GET /api/status` の `apple_hybrid` に測定値、採用モード、Core ML の層数と呼び出し回数が出ます。
+
+```json
+{"model_id":"/path/to/model.gguf","apple_mode":"cpu_gpu_ane","apple_cpu_layers":4}
+```
+
+実モデルで検査するコマンドは `.venv/bin/python macos/smoke_test.py 'dist/Edama Studio.app' --gguf /path/to/model.gguf --hybrid` です。ソースから試す場合は `bash macos/build_hybrid.sh` と `bash macos/bundle_llama.sh build/llama-stage` を実行してから、`PYTHONPATH=build/llama.cpp-b13743/gguf-py EDAMA_LLAMA_SERVER="$PWD/build/llama-stage/llama-server" .venv/bin/python -m edama_studio` で起動します。
 
 ##### コマンドライン
 

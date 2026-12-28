@@ -408,6 +408,8 @@ def create_studio_server(
                                 cpu_only=bool(body.get("cpu_only", False)),
                                 use_ane=bool(body.get("use_ane", False)),
                                 lm_studio_model=body.get("lm_studio_model") or None,
+                                apple_mode=body.get("apple_mode", "standard"),
+                                apple_cpu_layers=body.get("apple_cpu_layers", 4),
                             )
                         else:
                             res = manager.switch_adapters(

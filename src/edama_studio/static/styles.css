@@ -764,3 +764,25 @@ select:focus {
 .cache-dialog { border: 1px solid var(--border); border-radius: 10px; padding: 24px; max-width: 560px; width: calc(100% - 32px); color: var(--ink); background: var(--surface); }
 .cache-dialog::backdrop { background: rgba(0, 0, 0, 0.45); }
 .cache-confirm-name { overflow-wrap: anywhere; font-weight: 700; }
+
+.apple-panel {
+  margin-top: 16px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--paper);
+}
+.apple-panel p:empty { display: none; }
+.apple-score {
+  display: grid;
+  grid-template-columns: minmax(120px, auto) minmax(48px, 1fr) auto;
+  align-items: center;
+  gap: 10px;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  padding: 3px 0;
+}
+.apple-score progress { width: 100%; accent-color: var(--ink-muted); }
+.apple-score.selected { font-weight: 700; color: var(--ok); }
+.apple-score.selected progress { accent-color: var(--ok); }
+.apple-error { grid-column: 2 / -1; color: var(--ink-muted); overflow-wrap: anywhere; }

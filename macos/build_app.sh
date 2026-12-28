@@ -19,6 +19,7 @@ STAGE="$(mktemp -d "$ROOT/build/edama-macos.XXXXXX")"
 cleanup() { "$PYTHON" -c 'import shutil,sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$STAGE"; }
 trap cleanup EXIT
 
+bash "$ROOT/macos/build_hybrid.sh"
 export EDAMA_MACOS_KERNEL="$STAGE/edama_cpu_moe_macos_arm64.dylib"
 export PYINSTALLER_CONFIG_DIR="$STAGE/pyinstaller-cache"
 clang++ -O3 -std=c++17 -shared -fPIC -pthread \
@@ -38,6 +39,8 @@ for SIZE in 16 32 128 256 512; do
 done
 iconutil -c icns "$STAGE/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
 bash "$ROOT/macos/bundle_llama.sh" "$APP/Contents/Resources/llama"
+cp "$ROOT/build/llama-stage/llama-hybrid" "$APP/Contents/Resources/llama/"
+cp "$ROOT/build/llama.cpp-b13743/gguf-py/LICENSE" "$APP/Contents/Resources/llama/LICENSE-gguf-py"
 codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 ditto "$APP" "$OUTPUT"

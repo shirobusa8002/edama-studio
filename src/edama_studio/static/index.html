@@ -264,7 +264,7 @@
 
           <div class="grid-2 mt-md">
             <div>
-              <label class="label" for="eng-model-id">モデル ID またはローカルディレクトリ</label>
+              <label class="label" for="eng-model-id">モデル ID またはローカルパス</label>
               <input id="eng-model-id" type="text" value="StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-ternary" />
             </div>
             <div>
@@ -275,8 +275,34 @@
 
           <div class="mt-md">
             <button id="btn-gguf" class="btn btn-ghost hidden" type="button">GGUF ファイルを選択…</button>
-            <p class="hint">内蔵 llama.cpp で実行するには .gguf のパスを指定し、「モデルを読み込む」を押してください。コンテキストは 8,192 トークンです。VRAM バジェット、ANE、LoRA、Engram は適用されません。</p>
+            <p class="hint">内蔵 llama.cpp で実行するには .gguf のパスを指定し、「モデルを読み込む」を押してください。コンテキストは 8,192 トークンです。VRAM バジェット、LoRA、Engram は適用されません。</p>
           </div>
+          <section class="apple-panel hidden" id="apple-panel">
+            <div class="row-between">
+              <strong>Apple Silicon Hybrid Engine</strong>
+              <span class="pill pill-muted">GGUF · 実験機能</span>
+            </div>
+            <div class="grid-2 mt-sm">
+              <div>
+                <label class="label" for="apple-mode">実行モード</label>
+                <select id="apple-mode">
+                  <option value="standard">標準の llama.cpp</option>
+                  <option value="auto">自動 · 速度を比較して選択</option>
+                  <option value="metal">GPU 優先（Metal）</option>
+                  <option value="cpu_gpu">CPU + GPU</option>
+                  <option value="gpu_ane">GPU + ANE</option>
+                  <option value="cpu_gpu_ane">CPU + GPU + ANE</option>
+                </select>
+              </div>
+              <div id="apple-prefix" class="hidden">
+                <label class="label" for="apple-layers">CPU に置く MoE の範囲（先頭から）</label>
+                <input type="number" id="apple-layers" min="1" max="52" step="1" value="4" />
+              </div>
+            </div>
+            <p class="hint" id="apple-guide"></p>
+            <p class="hint" id="apple-state" role="status"></p>
+            <div id="apple-results"></div>
+          </section>
           <div class="mt-md">
             <label class="label" for="lmstudio-model">LM Studio の保存済みモデル</label>
             <div class="row-gap">
@@ -320,7 +346,7 @@
 
           <div class="row-gap mt-md">
             <label class="check-inline"><input id="eng-cpu-only" type="checkbox" /> CPU のみで実行</label>
-            <label class="check-inline"><input id="eng-use-ane" type="checkbox" /> Apple Neural Engine を使用（要 Core ML）</label>
+            <label class="check-inline"><input id="eng-use-ane" type="checkbox" /> PyTorch で Apple Neural Engine を使用</label>
             <label class="check-inline"><input id="eng-offload-engram" type="checkbox" checked /> Engram を CPU RAM に置く</label>
             <label class="check-inline"><input id="eng-kv-enabled" type="checkbox" checked /> KV/SSM プレフィックスキャッシュ</label>
             <label class="check-inline"><input id="eng-kv-int8" type="checkbox" /> CPU スナップショット INT8 圧縮</label>
