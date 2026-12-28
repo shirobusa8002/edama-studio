@@ -274,12 +274,16 @@
           </div>
 
           <div class="mt-md">
+            <button id="btn-gguf" class="btn btn-ghost hidden" type="button">GGUF ファイルを選択…</button>
+            <p class="hint">内蔵 llama.cpp で実行するには .gguf のパスを指定し、「モデルを読み込む」を押してください。コンテキストは 8,192 トークンです。VRAM バジェット、ANE、LoRA、Engram は適用されません。</p>
+          </div>
+          <div class="mt-md">
             <label class="label" for="lmstudio-model">LM Studio の保存済みモデル</label>
             <div class="row-gap">
               <select id="lmstudio-model"><option value="">プリセットまたはモデル ID を使う</option></select>
               <button id="btn-lmstudio-refresh" class="btn btn-ghost" type="button">一覧を更新</button>
             </div>
-            <p class="hint">一覧から選んで「モデルを読み込む」を押すと、LM Studio で起動して接続します。GGUF プリセットは同じリポジトリの保存済みモデルを探します。GPU 配分やアダプタは LM Studio 側で設定してください。</p>
+            <p class="hint">一覧から選んで「モデルを読み込む」を押すと、LM Studio で起動して接続します。「一覧を更新」で保存済みモデルを取得できます。GPU 配分やアダプタは LM Studio 側で設定してください。</p>
             <p id="lmstudio-status" class="hint" aria-live="polite"></p>
           </div>
 
@@ -288,7 +292,7 @@
               <button id="btn-download" class="btn btn-ghost" type="button">モデルをダウンロード</button>
               <button id="btn-download-cancel" class="btn btn-ghost hidden" type="button">ダウンロードを中止</button>
             </div>
-            <p class="hint">Hugging Face のキャッシュに保存します。中止後も取得済みファイルを再利用できます。GGUF は外部ランタイム用です。</p>
+            <p class="hint">Hugging Face のキャッシュに保存します。中止後も取得済みファイルを再利用できます。GGUF は保存後に内蔵エンジンで読み込めます。</p>
             <div id="download-gguf" class="hidden">
               <label class="label" for="download-file">ダウンロードする GGUF ファイル</label>
               <select id="download-file"></select>
@@ -296,6 +300,7 @@
             </div>
             <progress id="download-progress" class="hidden" aria-label="モデルのダウンロード進捗"></progress>
             <p id="download-status" class="hint" aria-live="polite"></p>
+            <button id="btn-downloaded-gguf" class="btn btn-ghost hidden" type="button">取得した GGUF を選択</button>
           </div>
 
           <div class="grid-3 mt-sm">

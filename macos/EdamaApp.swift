@@ -1,5 +1,6 @@
 import AppKit
 import WebKit
+import UniformTypeIdentifiers
 
 @main
 final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, WKUIDelegate, WKDownloadDelegate, WKScriptMessageHandler {
@@ -167,6 +168,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     private func showStudio(port: Int) {
         let config = WKWebViewConfiguration()
         config.userContentController.add(self, name: "edamaClipboard")
+        config.userContentController.add(self, name: "edamaGGUF")
         webView = WKWebView(frame: window.contentView?.bounds ?? .zero, configuration: config)
         webView.navigationDelegate = self
         webView.uiDelegate = self
@@ -205,10 +207,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
     @objc private func reload() { webView?.reload() }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-        guard message.name == "edamaClipboard", message.frameInfo.isMainFrame,
+        guard message.frameInfo.isMainFrame,
               message.frameInfo.securityOrigin.host == "127.0.0.1",
-              message.frameInfo.securityOrigin.port == port,
-              let text = message.body as? String, text.utf8.count < 1_000_000 else { return }
+              message.frameInfo.securityOrigin.port == port else { return }
+        if message.name == "edamaGGUF" {
+            let panel = NSOpenPanel()
+            panel.allowedContentTypes = [UTType(filenameExtension: "gguf") ?? .data]
+            panel.beginSheetModal(for: window) { [weak self] result in
+                guard result == .OK, let file = panel.url else { return }
+                self?.webView.callAsyncJavaScript("window.selectGGUF(path)", arguments: ["path": file.path],
+                                                  in: nil, in: .page, completionHandler: nil)
+            }
+            return
+        }
+        guard message.name == "edamaClipboard", let text = message.body as? String, text.utf8.count < 1_000_000 else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
     }

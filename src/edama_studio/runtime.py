@@ -130,6 +130,7 @@ class RuntimeManager:
         self.kv_cache_config = KVCacheConfig()
         self.prefix_cache = HybridPrefixCache(self.kv_cache_config)
         self.epoch_store = EpochAnchorStore()
+        self.gguf_server = None
         self.upstream_openai_url: str | None = None
         self.upstream_provider: str | None = None
         self.upstream_model_id: str | None = None
@@ -209,7 +210,10 @@ class RuntimeManager:
     def unload_model(self) -> dict[str, Any]:
         with self._lock:
             self.abort_event.set()
-            if self.upstream_provider == "lmstudio":
+            if self.gguf_server is not None:
+                self.gguf_server.close()
+                self.gguf_server = None
+            if self.upstream_provider in ("lmstudio", "gguf"):
                 self.upstream_openai_url = None
                 self.upstream_provider = None
                 self.upstream_model_id = None
@@ -264,8 +268,10 @@ class RuntimeManager:
         use_ane: bool = False,
         lm_studio_model: str | None = None,
     ) -> dict[str, Any]:
+        if not lm_studio_model and model_id_or_path.strip().lower().endswith(".gguf"):
+            return self.load_gguf(model_id_or_path, cpu_only or self.cpu_only, cpu_moe_threads)
         preset = get_preset(model_id_or_path)
-        gguf_ref = model_id_or_path.strip().lower().endswith((".gguf", "-gguf"))
+        gguf_ref = model_id_or_path.strip().lower().endswith("-gguf")
         if lm_studio_model or gguf_ref or (preset is not None and preset.runtime == "gguf_external"):
             return self.load_lmstudio_model(preset.hf_repo_id if preset else model_id_or_path, lm_studio_model)
         target_ref = preset.hf_repo_id if preset is not None else model_id_or_path
@@ -370,6 +376,32 @@ class RuntimeManager:
                 self.state = RuntimeState.ERROR
                 self.last_error = str(exc)
             raise
+
+    def load_gguf(self, value: str, cpu_only: bool, threads: int | None) -> dict[str, Any]:
+        from edama_studio.gguf import GGUFServer, executable, validate_file
+
+        path = validate_file(value)
+        binary = executable()
+        with self._lock:
+            self.unload_model()
+            self.state = RuntimeState.LOADING
+        try:
+            server = GGUFServer(binary, path, cpu_only=cpu_only, threads=threads)
+        except Exception as exc:
+            with self._lock:
+                self.state = RuntimeState.ERROR
+                self.last_error = str(exc)
+            raise
+        with self._lock:
+            self.gguf_server = server
+            self.model_id = self.last_model_id = path.name
+            self.model_format = "gguf"
+            self.resolved_model_dir = path.parent
+            self.upstream_openai_url = server.url
+            self.upstream_provider = "gguf"
+            self.upstream_model_id = "edama-gguf"
+            self.state = RuntimeState.READY
+            return self.get_status()
 
     def load_lmstudio_model(self, model_ref: str, selected: str | None = None) -> dict[str, Any]:
         from edama_studio import lmstudio
@@ -773,6 +805,8 @@ class RuntimeManager:
             clean = (url or "").strip().rstrip("/")
             if clean and not (clean.startswith("http://") or clean.startswith("https://")):
                 raise ValueError(f"Unsupported upstream URL scheme ({clean!r})")
+            if self.gguf_server is not None:
+                self.unload_model()
             if self.upstream_provider == "lmstudio":
                 self.model_id = None
                 self.model_format = None
@@ -852,6 +886,12 @@ class RuntimeManager:
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
+            if self.gguf_server is not None and self.gguf_server.process.poll() is not None:
+                self.gguf_server = None
+                self.upstream_openai_url = self.upstream_provider = self.upstream_model_id = None
+                self.model_id = self.model_format = self.resolved_model_dir = None
+                self.state = RuntimeState.ERROR
+                self.last_error = "内蔵 GGUF エンジンが終了しました。モデルを再読み込みしてください。"
             gpu_info: dict[str, Any] = {"available": False}
             if torch.cuda.is_available():
                 free_b, total_b = torch.cuda.mem_get_info(0)

@@ -158,16 +158,19 @@ bash macos/build_app.sh
 open 'dist/Edama Studio.app'
 ```
 
-ビルドには Xcode Command Line Tools が必要です。`dist/Edama Studio.app` が既にある場合は上書きせず終了します。別の出力先は `EDAMA_APP_OUTPUT`、ビルド用 Python は `EDAMA_BUILD_PYTHON` で指定できます。生成されたアプリはローカル用のアドホック署名です。他のMacへの配布には Developer ID 署名と公証が別途必要です。
+ビルドには Xcode Command Line Tools が必要です。初回ビルドでは公式 llama.cpp b13743 の macOS arm64 版を取得し、SHA-256 を検証してサーバー、共有ライブラリ、ライセンスを同梱します。以後は `build/llama-b13743.tar.gz` を再利用します。`dist/Edama Studio.app` が既にある場合は上書きせず終了します。別の出力先は `EDAMA_APP_OUTPUT`、ビルド用 Python は `EDAMA_BUILD_PYTHON` で指定できます。生成されたアプリはローカル用のアドホック署名です。他のMacへの配布には Developer ID 署名と公証が別途必要です。
 
 ビルド環境で `.venv/bin/python macos/smoke_test.py 'dist/Edama Studio.app'` を実行すると、小型の検証用モデルを一時生成し、アプリ内エンジンでの読み込みと生成を確認できます。`--ane` を追加すると Core ML 経路、`--training` を追加すると Looped LoRA 学習も検査します。それぞれ別に実行してください。モデルのダウンロードは行いません。
 
 - キャラクターデータや学習結果は `~/Library/Application Support/Edama Studio/Work/`、エンジンログは `~/Library/Logs/Edama Studio/engine.log` に保存します。アプリ内のメニューからログを開けます。
 - 「エンジン設定・OpenAI API」でモデルを選び、「モデルをダウンロード」を押すと、読み込み前に取得できます。進捗、必要な容量、保存先を表示します。中止やアプリの終了後も、取得済みファイルは再実行時に再利用されます。通常の Hugging Face キャッシュ（既定では `~/.cache/huggingface/hub/`）を使い、既にあるモデルも再利用します。読み込み時に未取得ファイルを自動取得する従来の使い方もできます。
 - 「モデルキャッシュ管理」では Hugging Face のモデルと未完了ダウンロードを一覧表示し、対象と解放見込みを確認して削除できます。対応する `huggingface_hub` では GGUF ファイルも個別に削除できます。Edama Studio での読み込み・学習・ダウンロード中は削除が制限されます。キャッシュは他のアプリとも共有されるため、他で使用していないことを確認してください。LM Studio のモデルや Xet の共通チャンクは対象外です。
-- GGUF は LM Studio をインストールし、一度起動してモデルを保存すると利用できます。「LM Studio の保存済みモデル」からモデルを選んで「モデルを読み込む」を押してください。GGUF プリセットを選んだ場合は、同じリポジトリの保存済みモデルを探します。複数形式がある場合は一覧から一つ選択します。必要なら LM Studio のローカルサーバーを起動し、会話を接続したモデルへ送ります。LM Studio のモデル一覧は Edama Studio の Hugging Face キャッシュとは別です。
+- **Mac アプリ単独で GGUF を使う**場合は、「エンジン設定・OpenAI API」→「GGUF ファイルを選択…」→「モデルを読み込む」の順で操作します。信頼できる配布元のモデルを使用してください。既存のファイルをその場で読み込むため、コピーや LM Studio の起動は不要です。
+- GGUF プリセットから「モデルをダウンロード」で形式を選んだ場合は、完了後に「取得した GGUF を選択」を押します。保存済みのモデルは「モデルキャッシュ管理」→「内蔵エンジンで使う」からも選べます。分割モデルはすべてのパートを同じフォルダに揃え、先頭ファイルを指定します。
+- 内蔵 llama.cpp はオフラインモードで起動し、認証付きのローカル接続で小説、RP、OpenAI 互換 API に応答します。アンロード・モデル切り替え・アプリ終了時に停止します。コンテキストは 8,192 トークン、同時生成は 1 件です。Metal の配分は llama.cpp が決めます。「CPU のみ」も使用できます。PyTorch 用の VRAM バジェット、ANE、LoRA、Engram は適用されません。
+- ソースから実行する場合は `llama-server` を PATH に置くか、`EDAMA_LLAMA_SERVER` に実行ファイルのパスを指定します。モデル ID 欄または `/api/load` の `model_id` にローカルの .gguf パスを指定してください。アプリ版の実モデル検査には `macos/smoke_test.py` の `--gguf /path/to/model.gguf` を使用できます。
+- LM Studio で実行したい場合は「LM Studio の保存済みモデル」の「一覧を更新」でモデルを選んで「モデルを読み込む」を押してください。LM Studio のモデル一覧は Hugging Face キャッシュとは別です。
 - 「アンロード」は Edama Studio からの LM Studio 接続を解除します。LM Studio 側のモデルやサーバーは、他のアプリで使っている場合に備えて停止しません。LM Studio で API 認証を有効にしている場合は `LM_API_TOKEN` を環境変数に設定してから Edama Studio を起動してください。
-- Edama Studio の「モデルをダウンロード」では GGUF の形式とサイズを確認して一つを取得できます。ダウンロード後に表示されるファイルを LM Studio にインポートするか、llama.cpp などで使用してください。内蔵エンジンでは GGUF を直接読み込みません。
 - アプリを終了すると内部サーバーと実行中の学習・ダウンロードジョブも終了します。OpenAI 互換 API のポートは起動ごとに自動選択され、画面の「エンジン設定・OpenAI API」に表示されます。サーバーはこのMacのループバックアドレスだけで待ち受け、ブラウザからのアクセスは `localhost` / `127.0.0.1` / `::1` のオリジンに限ります。
 - ANE を使う場合は、画面の「Apple Neural Engine を使用」を選んでモデルを読み込みます。Core ML はアプリに同梱されています。
 
@@ -286,13 +289,13 @@ for chunk in stream:
 | ロールプレイ `W4A8` | [`edama-petit-0.1-31b-a3b-roleplay-ja-w4a8`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-w4a8) | Group-64 INT4 × FP8/INT8 (19.0 GiB) | 対応（Engram + Looped LoRA） |
 | ロールプレイ BF16 + キット | [`edama-petit-0.1-31b-a3b-roleplay-character-lora-kit-ja`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-character-lora-kit-ja) | BF16 (59.6 GiB) | 対応（低VRAM時は自動INT4化） |
 | 日本語小説 BF16 | [`edama-petit-0.1-31b-a3b-novel-ja`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-novel-ja) | BF16 (58.3 GiB) | 対応（低VRAM時は自動INT4化） |
-| ロールプレイ GGUF バンドル | [`edama-petit-0.1-31b-a3b-roleplay-ja-gguf`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-gguf) | `TQ2_0`/`MXFP4_MOE`/`Q4_0`/`Q8_0` | 外部 `llama.cpp` 用（`--llama-server-url` プロキシ対応） |
-| 日本語小説 GGUF `Q8_0` | [`edama-petit-0.1-31b-a3b-novel-ja-gguf`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-novel-ja-gguf) | `Q8_0` (30.9 GiB) | 外部 `llama.cpp` 用（`--llama-server-url` プロキシ対応） |
+| ロールプレイ GGUF バンドル | [`edama-petit-0.1-31b-a3b-roleplay-ja-gguf`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-gguf) | `TQ2_0`/`MXFP4_MOE`/`Q4_0`/`Q8_0` | Mac 内蔵 / 外部 `llama.cpp` 対応 |
+| 日本語小説 GGUF `Q8_0` | [`edama-petit-0.1-31b-a3b-novel-ja-gguf`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-novel-ja-gguf) | `Q8_0` (30.9 GiB) | Mac 内蔵 / 外部 `llama.cpp` 対応 |
 | ロールプレイ 厳密3値化（低拒否版 v1） | [`edama-petit-0.1-31b-a3b-roleplay-ja-ternary-abliterated`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-ternary-abliterated) | `Q2_0 {-1,0,+1}` (12.2 GiB) | 対応（Engram + Looped LoRA） |
 | ロールプレイ BF16 + キット（Uncensored v2） | [`edama-petit-0.1-31b-a3b-roleplay-ja-abliterated`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-abliterated) | BF16 (59.6 GiB) | 対応（再較正済み Engram + キット） |
 | 日本語小説 BF16（Uncensored v2） | [`edama-petit-0.1-31b-a3b-novel-ja-abliterated`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-novel-ja-abliterated) | BF16 (58.3 GiB) | 対応（低VRAM時は自動INT4化） |
-| ロールプレイ GGUF（Uncensored v2 / v1） | [`edama-petit-0.1-31b-a3b-roleplay-ja-abliterated-gguf`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-abliterated-gguf) | `MXFP4_MOE` (16.39 GiB) / `Q8_0` (30.92 GiB) / `TQ2_0` (9.55 GiB) | 外部 `llama.cpp` 用（`--llama-server-url` プロキシ対応） |
-| 日本語小説 GGUF（Uncensored v2） | [`edama-petit-0.1-31b-a3b-novel-ja-abliterated-gguf`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-novel-ja-abliterated-gguf) | `MXFP4_MOE` (16.39 GiB) / `Q8_0` (30.92 GiB) | 外部 `llama.cpp` 用（`--llama-server-url` プロキシ対応） |
+| ロールプレイ GGUF（Uncensored v2 / v1） | [`edama-petit-0.1-31b-a3b-roleplay-ja-abliterated-gguf`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-roleplay-ja-abliterated-gguf) | `MXFP4_MOE` (16.39 GiB) / `Q8_0` (30.92 GiB) / `TQ2_0` (9.55 GiB) | Mac 内蔵 / 外部 `llama.cpp` 対応 |
+| 日本語小説 GGUF（Uncensored v2） | [`edama-petit-0.1-31b-a3b-novel-ja-abliterated-gguf`](https://huggingface.co/StudioYebisu-ship-it/edama-petit-0.1-31b-a3b-novel-ja-abliterated-gguf) | `MXFP4_MOE` (16.39 GiB) / `Q8_0` (30.92 GiB) | Mac 内蔵 / 外部 `llama.cpp` 対応 |
 
 ---
 

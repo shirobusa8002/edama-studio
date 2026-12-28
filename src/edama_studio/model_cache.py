@@ -138,12 +138,11 @@ class ModelCache:
                 try:
                     repo, strategy = self._strategy(info, {'repo_id': repo.repo_id, 'kind': 'repo'})
                     gguf = []
-                    if hasattr(info, 'delete_files'):
-                        for revision in sorted(repo.revisions, key=lambda r: r.commit_hash):
-                            for f in sorted(revision.files, key=lambda f: str(f.file_path)):
-                                if f.file_name.lower().endswith('.gguf'):
-                                    gguf.append({'filename': f.file_path.relative_to(revision.snapshot_path).as_posix(),
-                                                 'revision': revision.commit_hash, 'size_bytes': f.size_on_disk})
+                    for revision in sorted(repo.revisions, key=lambda r: r.commit_hash):
+                        for f in sorted(revision.files, key=lambda f: str(f.file_path)):
+                            if f.file_name.lower().endswith('.gguf'):
+                                gguf.append({'path': str(f.file_path), 'filename': f.file_path.relative_to(revision.snapshot_path).as_posix(),
+                                             'revision': revision.commit_hash, 'size_bytes': f.size_on_disk})
                     result.append({'repo_id': repo.repo_id, 'size_bytes': repo.size_on_disk,
                                    'reclaimable_bytes': strategy.expected_freed_size,
                                    'revisions': len(repo.revisions), 'files': repo.nb_files, 'gguf_files': gguf,

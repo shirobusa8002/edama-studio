@@ -139,13 +139,16 @@
 
     const he = st.hybrid_engine || {};
     $("backend-pill").textContent = st.upstream_openai_url
-      ? `${st.upstream_provider === "lmstudio" ? "LM Studio" : "llama-server"} | ${st.upstream_openai_url}`
+      ? st.upstream_provider === "gguf" ? "内蔵 llama.cpp | GGUF" : `${st.upstream_provider === "lmstudio" ? "LM Studio" : "llama-server"} | ${st.upstream_openai_url}`
       : (he.backend
           ? `${st.compute_device || ""} | ${he.backend} | GPU ${he.gpu_moe_layers || 0} / CPU ${he.cpu_moe_layers || 0}${st.ane?.enabled ? ` | ANE候補 ${st.ane.compatible_layers}/${st.ane.planned_ane_layers}層` : ""}`
           : "CPU-MoE 待機中");
 
     const gpu = st.gpu || {};
-    if (st.upstream_provider === "lmstudio") {
+    if (st.upstream_provider === "gguf") {
+      $("vram-text").textContent = "GGUF · 8,192 トークン";
+      $("vram-fill").style.width = "0%";
+    } else if (st.upstream_provider === "lmstudio") {
       $("vram-text").textContent = "GPU 使用量は LM Studio で確認";
       $("vram-fill").style.width = "0%";
     } else if (gpu.available) {
@@ -198,7 +201,7 @@
     }
     const upEl = $("eng-upstream-url");
     if (upEl && document.activeElement !== upEl) {
-      upEl.value = st.upstream_openai_url || "";
+      upEl.value = st.upstream_provider === "external" ? st.upstream_openai_url : "";
     }
 
     $("eng-status-json").textContent = JSON.stringify(
@@ -625,7 +628,12 @@
             remove.className = "btn btn-ghost btn-sm";
             remove.textContent = "この GGUF を削除";
             remove.addEventListener("click", () => confirmCacheDelete({ repo_id: model.repo_id, kind: "file", revision: file.revision, filename: file.filename }));
-            row.append(label, remove);
+            const use = document.createElement("button");
+            use.className = "btn btn-ghost btn-sm";
+            use.textContent = "内蔵エンジンで使う";
+            use.addEventListener("click", () => window.selectGGUF(file.path));
+            row.append(label, use);
+            if (data.file_deletion) row.appendChild(remove);
             card.appendChild(row);
           }
           for (const file of model.partial_files) {
@@ -695,7 +703,21 @@
         renderPresets();
       }
     });
-    refreshLmStudioModels();
+    window.selectGGUF = (path) => {
+      switchTab("engine");
+      const field = $("eng-model-id");
+      field.value = path;
+      field.dispatchEvent(new Event("input"));
+      renderPresets();
+      field.focus();
+      field.setSelectionRange(path.length, path.length);
+      showToast("GGUF を選択しました。「モデルを読み込む」を押してください。");
+    };
+    const picker = window.webkit?.messageHandlers?.edamaGGUF;
+    if (picker) {
+      $("btn-gguf").classList.remove("hidden");
+      $("btn-gguf").addEventListener("click", () => picker.postMessage(""));
+    }
 
     const charData = await apiJson("/api/characters");
     renderCharacters(charData.characters);
@@ -730,9 +752,12 @@
           idle: "", starting: "モデル情報を確認しています…", cancelling: "中止しています…",
           cancelled: "中止しました。再度ダウンロードすると、取得済みファイルを再利用します。",
           failed: `エラー: ${job.error || "ダウンロードに失敗しました。"}`,
-          completed: `ダウンロード完了: ${job.path || ""}${job.filename ? "（外部ランタイムで使用）" : ""}`,
+          completed: `ダウンロード完了: ${job.path || ""}`,
           downloading: `ダウンロード中: ${job.repo} / ${job.files_done || 0} / ${job.total_files || "?"} ファイル${job.bytes_total ? `（${bytes(job.bytes_done)} / ${bytes(job.bytes_total)}）` : ""}。全体 ${bytes(job.total_bytes)}、取得予定 ${bytes(job.remaining_bytes)}、空き ${bytes(job.free_bytes)}`,
         };
+        const use = $("btn-downloaded-gguf");
+        use.classList.toggle("hidden", !(job.status === "completed" && job.filename && job.path));
+        use.onclick = () => window.selectGGUF(job.path);
         $("download-status").textContent = messages[job.status] || "";
       } catch (_) { /* Retry on the next poll. */ }
     }
@@ -976,13 +1001,27 @@
       const thRaw = $("eng-threads").value.trim();
       const lmModel = $("lmstudio-model").value;
       const preset = state.presets.find(p => p.hf_repo_id === $("eng-model-id").value.trim());
-      showToast(lmModel || preset?.runtime === "gguf_external" ? "LM Studio でモデルを読み込んでいます…" : "モデルを読み込んでいます（初回はダウンロードが発生します）", 6000);
+      let modelId = $("eng-model-id").value.trim();
+      if (!lmModel && (preset?.runtime === "gguf_external" || /-gguf$/i.test(modelId))) {
+        try {
+          const cache = await apiJson("/api/model-cache");
+          const files = cache.models.find(m => m.repo_id.toLowerCase() === modelId.toLowerCase())?.gguf_files || [];
+          if (!files.length) return showToast("先に「モデルをダウンロード」で GGUF を取得してください。", 6000);
+          if (files.length > 1) {
+            switchTab("cache");
+            await refreshModelCache();
+            return showToast("使用する GGUF の「内蔵エンジンで使う」を押してください。", 6000);
+          }
+          modelId = files[0].path;
+        } catch (err) { return showToast(err.message, 6000); }
+      }
+      showToast(!lmModel && /[.]gguf$/i.test(modelId) ? "内蔵 llama.cpp で GGUF を読み込んでいます…" : lmModel ? "LM Studio でモデルを読み込んでいます…" : "モデルを読み込んでいます（初回はダウンロードが発生します）", 6000);
       $("btn-eng-load").disabled = true;
       try {
         const st = await apiJson("/api/load", {
           method: "POST",
           body: JSON.stringify({
-            model_id: $("eng-model-id").value.trim(),
+            model_id: modelId,
             vram_budget_gib: tier.vram_budget_gib,
             lora_path: $("eng-lora").value.trim() || null,
             engram_path: $("eng-engram").value.trim() || null,

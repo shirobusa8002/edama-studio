@@ -9,10 +9,13 @@ import argparse
 import json
 import os
 import signal
+import socket
 import subprocess
 import tempfile
 import time
 import urllib.request
+import urllib.error
+import urllib.parse
 from pathlib import Path
 
 import torch
@@ -60,7 +63,10 @@ def main() -> int:
     parser.add_argument("app", type=Path, help="Path to Edama Studio.app")
     parser.add_argument("--ane", action="store_true", help="Also exercise Core ML/ANE with a larger shared expert")
     parser.add_argument("--training", action="store_true", help="Also run one Looped LoRA training step")
+    parser.add_argument("--gguf", type=Path, help="Also load a local GGUF with bundled llama.cpp")
     args = parser.parse_args()
+    if args.gguf and (args.ane or args.training):
+        parser.error("Run --gguf separately from --ane and --training")
     if args.ane and args.training:
         parser.error("Run --ane and --training separately to verify both shutdown paths")
     engine = (args.app / "Contents/Resources/engine/edama-engine/edama-engine").resolve()
@@ -110,6 +116,32 @@ def main() -> int:
                     assert status["ane"]["predictions"] > 0 and status["ane"]["failed_layers"] == 0
                 if not args.ane:
                     post("/api/unload", {})
+                if args.gguf:
+                    status = post("/api/load", {"model_id": str(args.gguf.absolute())})
+                    assert status["upstream_provider"] == "gguf" and status["state"] == "ready"
+                    endpoint = status["upstream_openai_url"]
+                    try:
+                        urllib.request.urlopen(endpoint + "/v1/chat/completions", data=b"{}", timeout=3)
+                    except urllib.error.HTTPError as exc:
+                        assert exc.code == 401, exc
+                    else:
+                        raise AssertionError("The internal GGUF endpoint must require authentication")
+                    chat = {"messages": [{"role": "user", "content": "こんにちは"}],
+                            "max_tokens": 64, "temperature": 0, "enable_thinking": False}
+                    reply = post("/v1/chat/completions", {"model": "edama-studio", **chat})
+                    assert reply["usage"]["completion_tokens"] > 0, reply
+                    for route, body in (("/api/rp/chat", chat),
+                                        ("/api/novel/write", {"prompt": "海の朝を一文で描いて。", "max_tokens": 64})):
+                        request = urllib.request.Request(base + route, data=json.dumps(body).encode(),
+                                                         headers={"Content-Type": "application/json"})
+                        with urllib.request.urlopen(request, timeout=180) as response:
+                            events = [json.loads(line[5:]) for line in response if line.startswith(b"data:")]
+                        assert events[-1]["type"] == "done" and events[-1]["content"].strip(), events
+                        print(route, events[-1]["content"][:60], events[-1]["stats"]["decode_tok_per_s"], "tok/s")
+                    assert post("/api/unload", {})["upstream_openai_url"] is None
+                    with socket.socket() as probe:
+                        assert probe.connect_ex(("127.0.0.1", urllib.parse.urlsplit(endpoint).port)) != 0
+                    print("OK: standalone GGUF generation and unload")
                 if args.training:
                     char = temp / "work" / "characters" / "smoke"
                     char.mkdir(parents=True)

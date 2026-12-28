@@ -383,6 +383,9 @@ def create_studio_server(
                     self._send_json(HTTPStatus.OK, {"aborted": True})
                     return
                 if path in ("/api/unload", "/api/load", "/api/adapters"):
+                    if path == "/api/load" and str(body.get("model_id", "")).strip().lower().endswith(".gguf"):
+                        if not self._cache_request_allowed():
+                            return
                     # These change the model itself. Loading and unloading end a running reply, adapters wait for the user.
                     ends_reply = path != "/api/adapters"
                     if ends_reply:
@@ -558,7 +561,7 @@ def create_studio_server(
             def _release_gen_lock() -> None:
                 nonlocal lock_held
                 if lock_held:
-                    manager.state = RuntimeState.READY if manager.model is not None or manager.upstream_provider == "lmstudio" else RuntimeState.UNLOADED
+                    manager.state = RuntimeState.READY if manager.model is not None or manager.upstream_provider in ("lmstudio", "gguf") else RuntimeState.UNLOADED
                     lock_held = False
                     manager._gen_lock.release()
 
@@ -586,6 +589,8 @@ def create_studio_server(
                     headers = {**lm_headers(), "Accept": "text/event-stream"}
                 else:
                     headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+                if manager.gguf_server is not None and upstream_base == manager.gguf_server.url:
+                    headers["Authorization"] = "Bearer " + manager.gguf_server.key
                 req = urllib.request.Request(
                     f"{upstream_base}/v1/chat/completions",
                     data=_json_bytes(payload),
@@ -724,7 +729,7 @@ def create_studio_server(
             def _release_gen_lock() -> None:
                 nonlocal lock_held
                 if lock_held:
-                    manager.state = RuntimeState.READY if manager.model is not None or manager.upstream_provider == "lmstudio" else RuntimeState.UNLOADED
+                    manager.state = RuntimeState.READY if manager.model is not None or manager.upstream_provider in ("lmstudio", "gguf") else RuntimeState.UNLOADED
                     lock_held = False
                     manager._gen_lock.release()
 
@@ -747,6 +752,8 @@ def create_studio_server(
                     headers = {**lm_headers(), "Accept": "text/event-stream" if stream else "application/json"}
                 else:
                     headers = {"Content-Type": "application/json", "Accept": "text/event-stream" if stream else "application/json"}
+                if manager.gguf_server is not None and upstream_base == manager.gguf_server.url:
+                    headers["Authorization"] = "Bearer " + manager.gguf_server.key
                 req = urllib.request.Request(
                     f"{upstream_base}/v1/chat/completions",
                     data=_json_bytes(payload),

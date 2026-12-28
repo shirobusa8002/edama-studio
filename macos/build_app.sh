@@ -37,6 +37,7 @@ for SIZE in 16 32 128 256 512; do
   sips -z "$DOUBLE" "$DOUBLE" "$STAGE/icon.png" --out "$STAGE/AppIcon.iconset/icon_${SIZE}x${SIZE}@2x.png" >/dev/null
 done
 iconutil -c icns "$STAGE/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
+bash "$ROOT/macos/bundle_llama.sh" "$APP/Contents/Resources/llama"
 codesign --force --deep --sign - "$APP"
 codesign --verify --deep --strict "$APP"
 ditto "$APP" "$OUTPUT"
